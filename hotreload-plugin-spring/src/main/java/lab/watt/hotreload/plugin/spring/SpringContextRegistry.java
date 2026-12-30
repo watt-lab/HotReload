@@ -29,8 +29,24 @@ public final class SpringContextRegistry {
             if (CONTEXTS.add(context)) {
                 HotReloadLog.info("[spring] application context registered: " + context.getDisplayName());
             }
+            // 配置中心（Nacos/Apollo）变更联动：监听 EnvironmentChangeEvent 等带变更键的事件（幂等、失败隔离）
+            SpringEnvironmentChangeBridge.install(context);
         } catch (Throwable t) {
             HotReloadLog.warn("[spring] cannot register context: " + t);
+        }
+    }
+
+    /** Discovers an existing web context on its first request after a dynamic attach. */
+    public static synchronized void registerDispatcher(Object dispatcher) {
+        try {
+            Object candidate = dispatcher.getClass().getMethod("getWebApplicationContext").invoke(dispatcher);
+            if (candidate instanceof ConfigurableApplicationContext context && !CONTEXTS.contains(context)) {
+                if (SpringMvcRouteRefresher.captureExistingRoutes(context)) {
+                    registerContext(context);
+                }
+            }
+        } catch (Throwable t) {
+            HotReloadLog.debug("[spring] cannot discover dispatcher context: " + t);
         }
     }
 
@@ -43,6 +59,11 @@ public final class SpringContextRegistry {
                 SCAN_PACKAGES.add(basePackage);
             }
         }
+    }
+
+    /** 返回当前仍处于活跃状态的 Spring 应用上下文（只读快照），供其它插件安全遍历。 */
+    public static List<ConfigurableApplicationContext> getActiveContexts() {
+        return activeContexts();
     }
 
     static List<ConfigurableApplicationContext> activeContexts() {

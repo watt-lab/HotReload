@@ -1,4 +1,8 @@
 target/
+build/
+.gradle/
+out/
+.intellijPlatform/
 .idea/
 *.iml
 .classpath
@@ -7,3 +11,6 @@ target/
 .DS_Store
 .temp/
 *.log
+.screenshots/
+.trae-html-share-packages/
+spec/

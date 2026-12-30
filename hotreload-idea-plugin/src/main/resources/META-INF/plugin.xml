@@ -1,0 +1,63 @@
+<idea-plugin>
+    <id>lab.watt.hotreload</id>
+    <name>HotReload</name>
+    <vendor url="https://gitee.com/watt-lab/hotreload">watt-lab</vendor>
+    <description><![CDATA[
+        <p><b>HotReload</b> — Java 热重载工具：保存即生效，无需重启 JVM。</p>
+        <p><b>支持</b></p>
+        <ul>
+            <li>方法体修改；字段 / 方法增删、接口与首次父类变更（JBR 增强模式）</li>
+            <li>匿名类漂移迁移、JDK 代理重生成、Lambda 对齐、静态字段 / 枚举 / 存量实例字段刷新</li>
+            <li>Spring：Bean 与配置刷新、MVC 路由、Security 过滤链、Gateway 路由、事件与定时任务</li>
+            <li>主流生态：MyBatis-Plus、Kafka / RabbitMQ / JMS / RocketMQ、OpenFeign / Dubbo、XXL-JOB / Quartz / PowerJob、Hibernate、Nacos / Apollo</li>
+            <li>模板与资源：Thymeleaf / FreeMarker、静态资源、LiveReload、Logback / Log4j2</li>
+            <li>Spring Boot fat-jar、新增依赖热加载、server.port 热切、Fast Restart（需重启改动自动兜底）</li>
+            <li>AI 编码代理联动：CLI / MCP（远程热部署、方法直调、Groovy、SQL 监控、URL 定位）</li>
+            <li>IDEA 插件：自动挂载、保存即编译、常量联动、状态栏与工具窗口（手动重载、需重启清单）、JBR 提示</li>
+        </ul>
+        <p><b>不支持 / 有限支持</b></p>
+        <ul>
+            <li>标准 JDK 仅支持方法体修改；结构变更需 JBR；启动期配置与 BOOT-INF/lib 内依赖类不支持</li>
+            <li>Hibernate 实体结构 / 映射变更需重启或 Fast Restart；Fast Restart 连续超过 3 次需手动重启</li>
+        </ul>
+        <p align="center">当前适配 IntelliJ IDEA 2026.3 (build 263.*)</p>
+        <p align="center"><a href="https://gitee.com/watt-lab/hotreload">Gitee</a> ｜ <a href="https://github.com/watt-lab/HotReload">GitHub</a></p>
+    ]]></description>
+    <change-notes><![CDATA[
+        <h3>0.4.2</h3>
+        <ul>
+            <li>核心引擎：接口增删与首次修改父类（JBR 增强模式）；静态字段初始值提取、枚举常量刷新、存量实例新增字段初始化；匿名内部类漂移迁移、JDK 代理重生成、Lambda 对齐、危险结构安全门、SHA-256 摘要跳过未变类；OVERFLOW / 目录重建监听恢复、build marker 立即触发、逐类 outcomes 结果报告</li>
+            <li>需重启项与运行支撑：应用内快速重启 Fast Restart（默认开启，支持 java -cp / java -jar）、server.port 端口热切（Tomcat Connector 热切 + 非 Tomcat 重建 WebServer 兜底）、新增依赖热加载（deps-dir / 清单 + IDEA 自动导出）、插件开关 disabled-plugins</li>
+            <li>Spring：Security 过滤链全量重建（链增删、顺序变化、自定义排序器、混合 Bean 与额外参数）；Spring Cloud Gateway 路由热刷新；dynamic-datasource @DS；Lifecycle / SmartLifecycle 停启；AOP JDK 代理刷新；MVC 参数解析缓存清理；Nacos / Apollo 配置变更联动；Hibernate 实体缓存清理；scoped proxy / @Lookup / @Qualifier / @Order 修正</li>
+            <li>生态集成：@KafkaListener / @RabbitListener / @JmsListener / @RocketMQMessageListener 热注册；@XxlJob / Quartz / PowerJob 任务热注册；@DubboService / @DubboReference、@FeignClient 热刷新；静态资源热更新、Thymeleaf / FreeMarker 模板热重载、LiveReload 浏览器自动刷新；Logback / Log4j2 配置热重载；Jackson / Fastjson2 / Gson / HuTool / EasyExcel 缓存清理；Solon / Grails / Quarkus / SAP Commerce 适配</li>
+            <li>MyBatis-Plus：Mapper XML 修改 / 增删与失败回滚、注解 SQL、实体 TableInfo 与 CRUD 列同步、typeHandler / Interceptor、多数据源路由、新增 Mapper 接口 / Entity 自动注册</li>
+            <li>工具链：控制接口扩展（远程热部署 /reload、方法直调 /invoke、Groovy /groovy、SQL 监控 /sql，支持 control-token 鉴权）；hotreload-dev CLI（compile / push / invoke / groovy / sql / find-url）与 MCP server 工具扩展；SQL 监控插件</li>
+            <li>Spring Boot fat-jar：支持 java -jar（BOOT-INF/classes 解压监听 + jar 重建回放）</li>
+            <li>IDEA 插件：常量联动重编译改用 PSI 引用搜索并串行编译；设置页三个开关；工具窗口「手动重载」与「需重启的改动」清单及逐类结果；JBR 状态与语义提示；新增依赖自动导出；VM 参数与配置模板；非 JBR 提示；界面重构（状态栏图标 + 重载数量、状态着色表格、可折叠提示）</li>
+        </ul>
+    ]]></change-notes>
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.java</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <runConfigurationExtension implementation="lab.watt.hotreload.idea.HotReloadRunConfigurationExtension"/>
+        <applicationService serviceImplementation="lab.watt.hotreload.idea.HotReloadSettings"/>
+        <applicationConfigurable parentId="tools"
+                                 instance="lab.watt.hotreload.idea.HotReloadConfigurable"
+                                 id="lab.watt.hotreload.settings"
+                                 displayName="HotReload"/>
+        <fileDocumentManagerListener implementation="lab.watt.hotreload.idea.HotReloadSaveListener"/>
+        <statusBarWidgetFactory implementation="lab.watt.hotreload.idea.HotReloadStatusBarWidgetFactory" id="HotReloadStatus"/>
+        <projectService serviceImplementation="lab.watt.hotreload.idea.HotReloadStatusMonitor"/>
+        <notificationGroup id="HotReload" displayType="BALLOON"/>
+        <toolWindow id="HotReload" anchor="bottom" factoryClass="lab.watt.hotreload.idea.HotReloadToolWindowFactory" icon="/META-INF/pluginIcon.svg"/>
+    </extensions>
+    <actions>
+        <action id="HotReload.GenerateConfigTemplate"
+                class="lab.watt.hotreload.idea.action.GenerateHotReloadConfigAction"
+                text="生成 HotReload 配置模板 (hotreload.properties)"
+                description="在所选资源目录（src/main/resources 或 src/test/resources）生成 hotreload.properties 配置模板">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

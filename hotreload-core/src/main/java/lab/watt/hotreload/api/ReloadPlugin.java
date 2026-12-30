@@ -33,4 +33,10 @@ public interface ReloadPlugin {
      */
     default void onClassFilesAdded(ClassFilesAddedEvent event) {
     }
+
+    /**
+     * 监听目录中类文件被删除（例如删除源文件后清理输出目录）时调用。
+     */
+    default void onClassFilesDeleted(ClassFilesDeletedEvent event) {
+    }
 }

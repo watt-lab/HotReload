@@ -5,10 +5,14 @@ import java.io.InputStream;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 
 /**
  * 配置来源优先级：内置默认值 < classpath 下的 hotreload.properties < -Dhotreload.* 系统属性。
@@ -22,6 +26,16 @@ public final class HotReloadConfig {
     private static final String KEY_DEBOUNCE = "hotreload.debounce";
     private static final String KEY_LOG_LEVEL = "hotreload.log-level";
     private static final String KEY_LOG_FILE = "hotreload.log-file";
+    private static final String KEY_STATUS_FILE = "hotreload.status-file";
+    private static final String KEY_CONTROL_PORT = "hotreload.control-port";
+    private static final String KEY_CONTROL_TOKEN = "hotreload.control-token";
+    private static final String KEY_LIVE_RELOAD_PORT = "hotreload.live-reload-port";
+    private static final String KEY_RESET_STATIC = "hotreload.reset-statics";
+    private static final String KEY_FATJAR = "hotreload.fatjar";
+    private static final String KEY_FAST_RESTART = "hotreload.fast-restart";
+    private static final String KEY_BUILD_MARKER = "hotreload.build-marker";
+    private static final String KEY_DEPS_DIR = "hotreload.deps-dir";
+    private static final String KEY_DISABLED_PLUGINS = "hotreload.disabled-plugins";
 
     private final Properties properties;
 
@@ -93,6 +107,145 @@ public final class HotReloadConfig {
     public Path logFile() {
         String raw = properties.getProperty(KEY_LOG_FILE, "").trim();
         return raw.isEmpty() ? null : Paths.get(raw);
+    }
+
+    /**
+     * 热重载状态输出文件（供 IDEA 插件读取展示）；为空表示不输出。
+     */
+    public Path statusFile() {
+        String raw = properties.getProperty(KEY_STATUS_FILE, "").trim();
+        return raw.isEmpty() ? null : Paths.get(raw);
+    }
+
+    /**
+     * 类重定义后是否连未变更的静态字段也一并重置为初始值（默认 false，只更新变更字段）。
+     */
+    public boolean resetStatics() {
+        return Boolean.parseBoolean(properties.getProperty(KEY_RESET_STATIC, "false"));
+    }
+
+    /**
+     * 本地 HTTP 控制接口端口（hotreload.control-port），仅绑定 127.0.0.1；0 表示关闭，默认 0 不在未配置时开端口。
+     */
+    public int controlPort() {
+        String raw = properties.getProperty(KEY_CONTROL_PORT, "0").trim();
+        if (raw.isEmpty()) {
+            return 0;
+        }
+        try {
+            int port = Integer.parseInt(raw);
+            if (port > 0 && port <= 65535) {
+                return port;
+            }
+        } catch (NumberFormatException ignored) {
+            // 落到下方警告
+        }
+        HotReloadLog.warn("invalid " + KEY_CONTROL_PORT + " value: " + raw + ", control endpoint disabled");
+        return 0;
+    }
+
+    /**
+     * 简单版 LiveReload 浏览器自动刷新端口（hotreload.live-reload-port），仅绑定 127.0.0.1；
+     * 0 表示关闭，默认 0 不在未配置时开端口。
+     */
+    public int liveReloadPort() {
+        String raw = properties.getProperty(KEY_LIVE_RELOAD_PORT, "0").trim();
+        if (raw.isEmpty()) {
+            return 0;
+        }
+        try {
+            int port = Integer.parseInt(raw);
+            if (port == 0) {
+                return 0;
+            }
+            if (port > 0 && port <= 65535) {
+                return port;
+            }
+        } catch (NumberFormatException ignored) {
+            // 落到下方警告
+        }
+        HotReloadLog.warn("invalid " + KEY_LIVE_RELOAD_PORT + " value: " + raw + ", live reload disabled");
+        return 0;
+    }
+
+    /**
+     * 本地控制接口写入类请求的访问令牌（hotreload.control-token）：非空时 /reload、/invoke、/groovy、/sql/clear
+     * 需携带请求头 {@code X-HotReload-Token}；为空表示不校验。
+     */
+    public String controlToken() {
+        String raw = properties.getProperty(KEY_CONTROL_TOKEN, "");
+        return raw == null ? "" : raw.trim();
+    }
+
+    /**
+     * 显式指定的 Spring Boot fat-jar 路径（hotreload.fatjar）；为空表示自动从 java.class.path 探测。
+     * 相对路径基于启动目录解析。
+     */
+    public Path fatJarPath() {
+        String raw = properties.getProperty(KEY_FATJAR, "").trim();
+        return raw.isEmpty() ? null : Paths.get(raw).toAbsolutePath().normalize();
+    }
+
+    /**
+     * 热重载失败且必须重启（改父类/接口被拒、结构变更被拒、不可重定义等）时，是否自动执行应用内快速重启；
+     * 默认 true，false 关闭。
+     */
+    public boolean fastRestart() {
+        return Boolean.parseBoolean(properties.getProperty(KEY_FAST_RESTART, "true").trim());
+    }
+
+    /**
+     * 构建完成 marker 文件路径（hotreload.build-marker）；为空表示不启用。
+     * 构建工具在编译结束后写入或更新该文件，HotReload 检测到其 mtime 变化后立即结束防抖并 flush 当前变更。
+     * 相对路径基于启动目录解析。
+     */
+    public Path buildMarkerPath() {
+        String raw = properties.getProperty(KEY_BUILD_MARKER, "").trim();
+        return raw.isEmpty() ? null : Paths.get(raw).toAbsolutePath().normalize();
+    }
+
+    /**
+     * 新依赖 jar 投递目录（hotreload.deps-dir）：目录中新出现的 .jar 追加到 system class loader 搜索路径；
+     * 为空表示关闭。
+     */
+    public Path depsDir() {
+        String raw = properties.getProperty(KEY_DEPS_DIR, "").trim();
+        return raw.isEmpty() ? null : Paths.get(raw).toAbsolutePath().normalize();
+    }
+
+    /**
+     * 禁用的插件名集合（hotreload.disabled-plugins，逗号或分号分隔，trim 后转小写）；
+     * 未配置、空值或仅含空项时返回空集。
+     */
+    public Set<String> disabledPlugins() {
+        return parseDisabledPluginNames(properties.getProperty(KEY_DISABLED_PLUGINS, ""));
+    }
+
+    /**
+     * 解析逗号/分号分隔的插件名列表：逐项 trim 并转小写，忽略空项与非法项（含空白字符的项）。
+     */
+    public static Set<String> parseDisabledPluginNames(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Set.of();
+        }
+        Set<String> names = new LinkedHashSet<>();
+        for (String part : raw.split("[,;]")) {
+            String name = part.trim().toLowerCase(Locale.ROOT);
+            if (name.isEmpty()) {
+                continue;
+            }
+            boolean valid = true;
+            for (int i = 0; i < name.length(); i++) {
+                if (Character.isWhitespace(name.charAt(i))) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                names.add(name);
+            }
+        }
+        return names.isEmpty() ? Set.of() : Collections.unmodifiableSet(names);
     }
 
     /**

@@ -6,7 +6,7 @@
 
     <groupId>lab.watt.hotreload</groupId>
     <artifactId>hotreload-parent</artifactId>
-    <version>0.2.0-SNAPSHOT</version>
+    <version>0.3.0-SNAPSHOT</version>
     <packaging>pom</packaging>
 
     <name>HotReload</name>
@@ -24,9 +24,14 @@
     <modules>
         <module>hotreload-core</module>
         <module>hotreload-plugin-spring</module>
+        <module>hotreload-plugin-mybatis-plus</module>
+        <module>hotreload-plugin-ecosystem</module>
+        <module>hotreload-dev</module>
         <module>hotreload-agent</module>
         <module>hotreload-example</module>
         <module>hotreload-example-spring</module>
+        <module>hotreload-example-mybatis-plus</module>
+        <module>hotreload-example-web</module>
     </modules>
 
     <properties>

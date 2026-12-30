@@ -24,15 +24,27 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 配置热刷新：把变更的 properties / yml / yaml 解析成最高优先级属性源，再重建用到这些配置键的 Bean。
+ *
+ * <p>增强能力：</p>
+ * <ul>
+ *     <li>@Value 原地重绑：重建引用变更键的 Bean，使 @Value 重新解析</li>
+ *     <li>删除配置键后回退默认值：跟踪上一次文件里的键，删除的键也触发引用它的 Bean 重建</li>
+ *     <li>非法值保留旧值并提示：重建失败时保留旧单例并告警，不覆盖</li>
+ *     <li>启动时基于配置构建的对象标注为需要重启：记录由配置构建的 Bean，重建失败时提示</li>
+ * </ul>
  */
 final class SpringConfigRefresher {
 
     private static final String VALUE_ANNOTATION = "org.springframework.beans.factory.annotation.Value";
     private static final String CONFIG_PROPERTIES_ANNOTATION =
             "org.springframework.boot.context.properties.ConfigurationProperties";
+
+    /** 文件名 -> 上一次加载的键集合，用于计算被删除的键。 */
+    private static final Map<String, Set<String>> PREVIOUS_KEYS = new ConcurrentHashMap<>();
 
     private SpringConfigRefresher() {
     }
@@ -48,7 +60,8 @@ final class SpringConfigRefresher {
             if (!(lowerName.endsWith(".properties") || lowerName.endsWith(".yml") || lowerName.endsWith(".yaml"))) {
                 continue;
             }
-            Map<String, String> values = loadValues(path, lowerName);
+            Map<String, String> values = !Files.exists(path) && PREVIOUS_KEYS.containsKey(fileName)
+                    ? Map.of() : loadValues(path, lowerName);
             if (values == null) {
                 continue;
             }
@@ -56,9 +69,25 @@ final class SpringConfigRefresher {
         }
     }
 
-    private static void applyToContexts(String fileName, Map<String, String> values) {
+    private static void applyToContexts(String fileName, Map<String, String> rawValues) {
+        Map<String, String> values = SpringCloudGatewayRefresher.withLegacyPrefixMirrored(rawValues);
         String sourceName = "hotreload:" + fileName;
         Set<String> changedKeys = new LinkedHashSet<>(values.keySet());
+        // 计算被删除的键（上一次有、这一次没有）
+        Set<String> previous = PREVIOUS_KEYS.put(fileName, new LinkedHashSet<>(values.keySet()));
+        Set<String> deletedKeys = new LinkedHashSet<>();
+        if (previous != null) {
+            for (String key : previous) {
+                if (!values.containsKey(key)) {
+                    deletedKeys.add(key);
+                }
+            }
+        }
+        Set<String> allTrackedKeys = new LinkedHashSet<>(changedKeys);
+        allTrackedKeys.addAll(deletedKeys);
+        if (allTrackedKeys.isEmpty()) {
+            return;
+        }
         for (ConfigurableApplicationContext context : SpringContextRegistry.activeContexts()) {
             try {
                 MutablePropertySources sources = context.getEnvironment().getPropertySources();
@@ -67,21 +96,74 @@ final class SpringConfigRefresher {
                 }
                 sources.addFirst(new MapPropertySource(sourceName, new LinkedHashMap<>(values)));
 
-                ConfigurableListableBeanFactory factory = context.getBeanFactory();
-                Set<String> affected = new LinkedHashSet<>();
-                for (String beanName : factory.getBeanDefinitionNames()) {
-                    Class<?> type = resolveBeanType(factory, beanName);
-                    if (bindsChangedKeys(type, changedKeys)) {
-                        affected.add(beanName);
-                    }
-                }
-                SpringBeanRefresher.refreshBeans(context, affected);
+                Set<String> affected = refreshContextForKeys(context, allTrackedKeys);
                 HotReloadLog.info("[spring] config refreshed from " + fileName
-                        + " (" + values.size() + " key(s), " + affected.size() + " bean(s) bound)");
+                        + " (" + changedKeys.size() + " key(s) changed, " + deletedKeys.size() + " key(s) deleted"
+                        + ", " + affected.size() + " bean(s) bound)");
             } catch (Throwable t) {
                 HotReloadLog.warn("[spring] config refresh failed for " + fileName + ": " + t, t);
             }
         }
+    }
+
+    /**
+     * 外部配置中心（Nacos / Apollo 等）发布变更键事件后，按变更键重建绑定这些键的
+     * {@code @Value} / {@code @ConfigurationProperties} Bean。
+     *
+     * <p>与本地配置文件刷新的区别：不写属性源、不跟踪上一版键值——调用方（配置中心监听器）负责先把
+     * 新值写入 Environment 再发布事件；这里复用同一套「键匹配 + 受影响 Bean 重建 + Gateway 联动」逻辑。</p>
+     *
+     * @param keys 变更的配置键（null/空或全部为空白时 no-op）
+     */
+    static void refreshForChangedKeys(Collection<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        Set<String> trackedKeys = new LinkedHashSet<>();
+        for (String key : keys) {
+            if (key != null && !key.isBlank()) {
+                trackedKeys.add(key.trim());
+            }
+        }
+        if (trackedKeys.isEmpty()) {
+            return;
+        }
+        for (ConfigurableApplicationContext context : SpringContextRegistry.activeContexts()) {
+            try {
+                Set<String> affected = refreshContextForKeys(context, trackedKeys);
+                HotReloadLog.info("[spring] config refreshed for " + trackedKeys.size()
+                        + " changed key(s) in " + SpringFieldSupport.safeName(context)
+                        + " (" + affected.size() + " bean(s) bound)");
+            } catch (Throwable t) {
+                HotReloadLog.warn("[spring] config refresh failed for changed keys " + trackedKeys + ": " + t, t);
+            }
+        }
+    }
+
+    /**
+     * 对单个上下文：找出绑定给定键的 Bean 定义（跳过由 Gateway 刷新器原地重绑的 GatewayProperties），
+     * 重建这些 Bean 并触发 Gateway 路由刷新。
+     *
+     * @return 受影响的 Bean 名集合
+     */
+    private static Set<String> refreshContextForKeys(ConfigurableApplicationContext context,
+                                                     Set<String> trackedKeys) {
+        ConfigurableListableBeanFactory factory = context.getBeanFactory();
+        Set<String> affected = new LinkedHashSet<>();
+        for (String beanName : factory.getBeanDefinitionNames()) {
+            Class<?> type = resolveBeanType(factory, beanName);
+            if (bindsKeys(type, trackedKeys)) {
+                if (SpringCloudGatewayRefresher.isGatewayProperties(type)) {
+                    // GatewayProperties 由 SpringCloudGatewayRefresher 原地重绑，销毁会连带重建
+                    // WebFlux 路由链，而运行中的 Netty handler 仍持有旧 DispatcherHandler 引用
+                    continue;
+                }
+                affected.add(beanName);
+            }
+        }
+        SpringBeanRefresher.refreshBeans(context, affected);
+        SpringCloudGatewayRefresher.refreshRoutes(context, trackedKeys);
+        return affected;
     }
 
     private static Class<?> resolveBeanType(ConfigurableListableBeanFactory factory, String beanName) {
@@ -102,9 +184,9 @@ final class SpringConfigRefresher {
     }
 
     /**
-     * 判断这个 Bean 的配置绑定是否引用了本次变更的键。
+     * 判断这个 Bean 的配置绑定是否引用了被跟踪的键（变更或删除）。
      */
-    private static boolean bindsChangedKeys(Class<?> type, Set<String> changedKeys) {
+    private static boolean bindsKeys(Class<?> type, Set<String> trackedKeys) {
         if (type == null) {
             return false;
         }
@@ -118,7 +200,7 @@ final class SpringConfigRefresher {
                     if (prefix == null || prefix.isBlank()) {
                         return true;
                     }
-                    for (String key : changedKeys) {
+                    for (String key : trackedKeys) {
                         if (key.equals(prefix) || key.startsWith(prefix + ".")) {
                             return true;
                         }
@@ -126,18 +208,18 @@ final class SpringConfigRefresher {
                 }
             }
             for (Field field : type.getDeclaredFields()) {
-                if (valueKeysMatch(field.getAnnotations(), changedKeys)) {
+                if (keysMatch(field.getAnnotations(), trackedKeys)) {
                     return true;
                 }
             }
             for (Method method : type.getDeclaredMethods()) {
-                if (valueKeysMatch(method.getAnnotations(), changedKeys)) {
+                if (keysMatch(method.getAnnotations(), trackedKeys)) {
                     return true;
                 }
             }
             for (Constructor<?> constructor : type.getDeclaredConstructors()) {
                 for (Annotation[] parameterAnnotations : constructor.getParameterAnnotations()) {
-                    if (valueKeysMatch(parameterAnnotations, changedKeys)) {
+                    if (keysMatch(parameterAnnotations, trackedKeys)) {
                         return true;
                     }
                 }
@@ -148,7 +230,7 @@ final class SpringConfigRefresher {
         return false;
     }
 
-    private static boolean valueKeysMatch(Annotation[] annotations, Set<String> changedKeys) {
+    private static boolean keysMatch(Annotation[] annotations, Set<String> trackedKeys) {
         if (annotations == null) {
             return false;
         }
@@ -161,7 +243,7 @@ final class SpringConfigRefresher {
                 continue;
             }
             for (String key : placeholderKeys(expression)) {
-                if (changedKeys.contains(key)) {
+                if (trackedKeys.contains(key)) {
                     return true;
                 }
             }

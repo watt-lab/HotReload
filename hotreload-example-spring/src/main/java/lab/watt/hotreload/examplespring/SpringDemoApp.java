@@ -26,7 +26,9 @@ public class SpringDemoApp {
             }
             System.out.println("tick " + i
                     + " | greet=" + service.greet()
-                    + " | " + newBean);
+                    + " | " + newBean
+                    + " | demoExtra=" + (context.containsBean("demoExtra") ? "on" : "off")
+                    + " | xmlBean=" + (context.containsBean("xmlBean") ? context.getBean("xmlBean") : "off"));
             System.out.flush();
             Thread.sleep(500L);
         }
