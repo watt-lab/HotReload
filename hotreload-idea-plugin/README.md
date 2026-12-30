@@ -2,9 +2,7 @@
 
 HotReload 热重载套件的 IntelliJ IDEA 插件（0.4.2，MVP）。
 
-仓库地址：
-- Gitee：https://gitee.com/watt-lab/hotreload
-- GitHub：https://github.com/watt-lab/HotReload
+仓库地址：[Gitee](https://gitee.com/watt-lab/hotreload) ｜ [GitHub](https://github.com/watt-lab/HotReload)
 
 ## 功能
 

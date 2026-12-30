@@ -3,7 +3,7 @@
     <name>HotReload</name>
     <vendor url="https://gitee.com/watt-lab/hotreload">watt-lab</vendor>
     <description><![CDATA[
-        <p><b>HotReload</b> — Java 热重载工具：保存即生效，无需重启 JVM。</p>
+        <p><b>HotReload</b> - Java hot-reload toolkit for IntelliJ IDEA. Save and see changes instantly without restarting the JVM. 保存即生效，无需重启 JVM。</p>
         <p><b>支持</b></p>
         <ul>
             <li>方法体修改；字段 / 方法增删、接口与首次父类变更（JBR 增强模式）</li>
