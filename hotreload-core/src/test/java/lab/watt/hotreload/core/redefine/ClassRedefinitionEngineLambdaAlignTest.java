@@ -118,7 +118,66 @@ class ClassRedefinitionEngineLambdaAlignTest {
     }
 
     // ------------------------------------------------------------------
-    // 2) 无法确定映射（读不到旧实现字节且新旧槽位不一致）：跳过 + 重启 hint
+    // 2) 旧字节从类加载时的 digest 缓存读取（dev 快照目录被原地覆盖、resource 读不到旧字节）：
+    //    仍能按指纹对齐顺移槽位，不跳过
+    // ------------------------------------------------------------------
+
+    @Test
+    void alignsShiftedLambdaSlotsUsingCachedOldBytesWhenResourceOverwritten() throws Exception {
+        String pkg = uniquePackage("lambda-digest");
+        String host = pkg + ".LambdaHost";
+        String v1 = source(pkg,
+                "        Supplier<String> a = () -> \"a\";\n"
+                        + "        Supplier<String> b = () -> \"b\";\n"
+                        + "        return which == 0 ? a : b;\n");
+        String v2 = source(pkg,
+                "        Supplier<String> b = () -> \"b\";\n"
+                        + "        return b;\n");
+
+        try (TestClassCompiler compiler = new TestClassCompiler(tempDir.resolve("lambda-digest"))) {
+            compiler.compileV1(host, v1);
+            Class<?> v1Loaded = compiler.loadV1(host);
+            byte[] v1Bytes = readClassBytes(v1Loaded, host);
+            assertNotNull(v1Bytes);
+
+            // resource 不提供旧字节（模拟 dev-classes 被新字节原地覆盖）
+            NoResourceLoader loader = new NoResourceLoader(
+                    ClassRedefinitionEngineLambdaAlignTest.class.getClassLoader());
+            Class<?> hostClass = loader.define(host, v1Bytes);
+
+            compiler.publishV2(host, v2);
+
+            FakeInstrumentation fake = new FakeInstrumentation(hostClass);
+            ClassRedefinitionEngine engine =
+                    new ClassRedefinitionEngine(fake.proxy(), List.of(compiler.watchRoot()));
+            // 模拟类加载时 transformer 缓存原始字节
+            fake.fireTransform(loader, internal(host), null,
+                    watchRootDomain(compiler.watchRoot()), v1Bytes);
+
+            RedefinitionResult result = engine.redefine(List.of(host));
+
+            assertTrue(result.failed().isEmpty(), result.failed().toString());
+            assertTrue(result.skipped().isEmpty(), result.skipped().toString());
+            assertEquals(List.of(hostClass), result.redefined(),
+                    "有旧字节缓存时应完成槽位对齐并重定义: " + result.failureHints());
+            ClassDefinition definition = fake.definitions().stream()
+                    .filter(d -> d.getDefinitionClass() == hostClass)
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(definition, "应提交重定义");
+            Map<String, Set<String>> oldConstants = lambdaStringConstants(v1Bytes);
+            String oldASlot = slotWithConstant(oldConstants, "a");
+            String oldBSlot = slotWithConstant(oldConstants, "b");
+            Map<String, Set<String>> newConstants = lambdaStringConstants(definition.getDefinitionClassFile());
+            assertEquals(Set.of(oldASlot, oldBSlot), newConstants.keySet(),
+                    "提交字节应保留全部旧 lambda 槽位名");
+            assertTrue(newConstants.get(oldBSlot).contains("b"), "旧 b 槽位应保留真实实现");
+            assertFalse(newConstants.get(oldASlot).contains("a"), "已删除 lambda 的旧槽位应由兜底桩占位");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3) 无法确定映射（读不到旧实现字节且新旧槽位不一致）：跳过 + 重启 hint
     // ------------------------------------------------------------------
 
     @Test
@@ -182,6 +241,12 @@ class ClassRedefinitionEngineLambdaAlignTest {
 
     private static String internal(String className) {
         return className.replace('.', '/');
+    }
+
+    private static java.security.ProtectionDomain watchRootDomain(Path root) throws Exception {
+        java.security.CodeSource codeSource =
+                new java.security.CodeSource(root.toUri().toURL(), (java.security.cert.Certificate[]) null);
+        return new java.security.ProtectionDomain(codeSource, null);
     }
 
     private static byte[] readClassBytes(Class<?> cls, String className) throws IOException {

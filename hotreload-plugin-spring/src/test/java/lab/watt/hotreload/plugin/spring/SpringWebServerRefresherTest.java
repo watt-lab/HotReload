@@ -106,7 +106,7 @@ class SpringWebServerRefresherTest {
             Path properties = directory.resolve("application.properties");
             Files.writeString(properties, "server.port=" + freePort() + "\n");
             assertDoesNotThrow(() -> SpringWebServerRefresher.refresh(List.of(properties)));
-            assertNull(plain.getEnvironment().getProperty("server.port"));
+            assertFalse(hasHotReloadWebServerSource(plain.getEnvironment()), "非 Web 上下文不应写入 hotreload:web-server 属性源");
         }
 
         try (StubWebContext nonTomcat = new StubWebContext(new NonTomcatWebServer())) {
@@ -116,7 +116,7 @@ class SpringWebServerRefresherTest {
             Path properties = directory.resolve("application.properties");
             Files.writeString(properties, "server.port=" + freePort() + "\n");
             assertDoesNotThrow(() -> SpringWebServerRefresher.refresh(List.of(properties)));
-            assertNull(nonTomcat.getEnvironment().getProperty("server.port"));
+            assertFalse(hasHotReloadWebServerSource(nonTomcat.getEnvironment()), "非 Tomcat 上下文不应写入 hotreload:web-server 属性源");
         }
     }
 
@@ -270,7 +270,7 @@ class SpringWebServerRefresherTest {
             assertTrue(newServer.stopped);
             assertFalse(oldServer.stopped);
             assertSame(oldServer, context.currentWebServer());
-            assertNull(context.getEnvironment().getProperty("server.port"));
+            assertFalse(hasHotReloadWebServerSource(context.getEnvironment()), "重建失败不应写入 hotreload:web-server 属性源");
             assertTrue(stderr.contains("keeping old web server"), stderr);
         }
     }
@@ -289,10 +289,85 @@ class SpringWebServerRefresherTest {
             String stderr = captureStderr(() -> assertDoesNotThrow(
                     () -> SpringWebServerRefresher.refresh(List.of(properties))));
 
-            assertNull(context.getEnvironment().getProperty("server.port"));
+            assertFalse(hasHotReloadWebServerSource(context.getEnvironment()), "不可重建的 WebServer 不应写入 hotreload:web-server 属性源");
             assertSame(oldServer, context.currentWebServer());
             assertTrue(stderr.contains("cannot be rebuilt"), stderr);
         }
+    }
+
+    @Test
+    void hotAppliesServerCompressionToRunningTomcatConnector(@TempDir Path directory) throws Exception {
+        ServletWebServerApplicationContext context = startWebContext();
+        Object webServer = context.getWebServer();
+        Object tomcat = invokeNoArg(webServer, "getTomcat");
+        Object service = invokeNoArg(tomcat, "getService");
+        Object[] connectors = (Object[]) invokeNoArg(service, "findConnectors");
+        Object connector = connectors[0];
+        Object protocol = invokeNoArg(connector, "getProtocolHandler");
+
+        Path yml = directory.resolve("application.yml");
+        Files.writeString(yml, "server:\n  compression:\n    enabled: true\n"
+                + "    min-response-size: 1KB\n    mime-types: text/html, application/json\n");
+        assertDoesNotThrow(() -> SpringConfigRefresher.refresh(List.of(yml)));
+        assertEquals("on", invokeNoArg(protocol, "getCompression"));
+        assertEquals(1024, invokeNoArg(protocol, "getCompressionMinSize"));
+        assertEquals("text/html,application/json", invokeNoArg(protocol, "getCompressibleMimeType"));
+
+        // 关闭压缩并移除 mime-types：应恢复关闭与 Boot 默认列表
+        Files.writeString(yml, "server:\n  compression:\n    enabled: false\n");
+        assertDoesNotThrow(() -> SpringConfigRefresher.refresh(List.of(yml)));
+        assertEquals("off", invokeNoArg(protocol, "getCompression"));
+        assertEquals("text/html,text/xml,text/plain,text/css,text/javascript,"
+                        + "application/javascript,application/json,application/xml",
+                invokeNoArg(protocol, "getCompressibleMimeType"));
+    }
+
+    @Test
+    void hotAppliesServerTomcatConnectorParameters(@TempDir Path directory) throws Exception {
+        ServletWebServerApplicationContext context = startWebContext();
+        Object tomcat = invokeNoArg(context.getWebServer(), "getTomcat");
+        Object service = invokeNoArg(tomcat, "getService");
+        Object[] connectors = (Object[]) invokeNoArg(service, "findConnectors");
+        Object protocol = invokeNoArg(connectors[0], "getProtocolHandler");
+
+        Path yml = directory.resolve("application.yml");
+        Files.writeString(yml, "server:\n  tomcat:\n    threads:\n      max: 123\n      min-spare: 12\n"
+                + "    max-connections: 321\n    accept-count: 42\n"
+                + "    connection-timeout: 1500ms\n    keep-alive-timeout: 3s\n"
+                + "    max-keep-alive-requests: 77\n");
+        assertDoesNotThrow(() -> SpringConfigRefresher.refresh(List.of(yml)));
+        assertEquals(123, invokeNoArg(protocol, "getMaxThreads"));
+        assertEquals(12, invokeNoArg(protocol, "getMinSpareThreads"));
+        assertEquals(321, invokeNoArg(protocol, "getMaxConnections"));
+        assertEquals(42, invokeNoArg(protocol, "getAcceptCount"));
+        assertEquals(1500, invokeNoArg(protocol, "getConnectionTimeout"));
+        assertEquals(3000, invokeNoArg(protocol, "getKeepAliveTimeout"));
+        assertEquals(77, invokeNoArg(protocol, "getMaxKeepAliveRequests"));
+
+        // 非法组合（min-spare > max）整体拒绝并告警，不改动已生效值
+        Files.writeString(yml, "server:\n  tomcat:\n    threads:\n      max: 100\n      min-spare: 200\n");
+        String stderr = captureStderr(() -> assertDoesNotThrow(
+                () -> SpringConfigRefresher.refresh(List.of(yml))));
+        assertTrue(stderr.contains("restart required"), stderr);
+        assertEquals(123, invokeNoArg(protocol, "getMaxThreads"));
+        assertEquals(12, invokeNoArg(protocol, "getMinSpareThreads"));
+    }
+
+    private static Object invokeNoArg(Object target, String methodName) throws Exception {
+        java.lang.reflect.Method method = null;
+        for (Class<?> type = target.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
+            try {
+                method = type.getDeclaredMethod(methodName);
+                break;
+            } catch (NoSuchMethodException ignored) {
+                // continue up hierarchy
+            }
+        }
+        if (method == null) {
+            throw new NoSuchMethodException(target.getClass().getName() + "#" + methodName + "()");
+        }
+        method.setAccessible(true);
+        return method.invoke(target);
     }
 
     @Test
@@ -463,6 +538,18 @@ class SpringWebServerRefresherTest {
         public Object getTomcat() {
             throw new IllegalStateException("simulated tomcat access failure");
         }
+    }
+
+    /** 检查 Environment 是否包含 refresher 写入的 hotreload:web-server: 属性源（不受 SERVER_PORT 环境变量影响）。 */
+    private static boolean hasHotReloadWebServerSource(org.springframework.core.env.Environment env) {
+        if (env instanceof org.springframework.core.env.ConfigurableEnvironment configurable) {
+            for (org.springframework.core.env.PropertySource<?> source : configurable.getPropertySources()) {
+                if (source.getName().startsWith("hotreload:web-server:")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** 支持方案 B 的可重建测试上下文：createWebServer() 从 Environment 读取新端口并返回新 server。 */

@@ -48,8 +48,10 @@ class InstanceFieldInitEngineTest {
 
                 RedefinitionResult result = engine.redefine(List.of(host));
                 assertEquals(List.of(hostClass), result.redefined(), "重定义应成功: " + result);
-                assertEquals(1, fake.definitions().size());
-                byte[] submitted = fake.definitions().get(0).getDefinitionClassFile();
+                // 两阶段 Schema-First：Phase A 骨架 + Phase C 最终字节，共 2 次 redefine
+                assertEquals(2, fake.definitions().size(),
+                        "存在 tracked 实例且新增带初值实例字段应触发两阶段（A 骨架 + C 最终）");
+                byte[] submitted = fake.definitions().get(fake.definitions().size() - 1).getDefinitionClassFile();
                 assertFalse(java.util.Arrays.equals(v2Bytes, submitted),
                         "存在 tracked 实例时提交字节应包含构造器钩子");
                 assertTrue(containsAscii(submitted, "lab/watt/hotreload/core/redefine/TrackedInstances"));
@@ -59,7 +61,7 @@ class InstanceFieldInitEngineTest {
                 // 摘要按未插桩原始字节记录：磁盘字节未变时再次 redefine 应跳过
                 RedefinitionResult again = engine.redefine(List.of(host));
                 assertTrue(again.redefined().isEmpty(), "摘要应仍匹配原始字节，跳过未变类");
-                assertEquals(1, fake.definitions().size());
+                assertEquals(2, fake.definitions().size());
             } finally {
                 TrackedInstances.clear(hostClass);
             }

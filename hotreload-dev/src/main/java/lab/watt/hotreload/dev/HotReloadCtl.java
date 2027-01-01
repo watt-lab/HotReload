@@ -49,6 +49,8 @@ public final class HotReloadCtl {
     public static final String HOST = "127.0.0.1";
     /** compile 子命令未提供构建命令时的默认命令。 */
     static final List<String> DEFAULT_COMPILE_COMMAND = List.of("mvn", "-q", "-DskipTests", "compile");
+    /** apply/wait 默认等待超时（毫秒）。 */
+    static final long DEFAULT_TIMEOUT_MS = 15000L;
 
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3))
@@ -72,6 +74,10 @@ public final class HotReloadCtl {
         public boolean ok() {
             return statusCode >= 200 && statusCode < 300;
         }
+    }
+
+    /** apply/wait 结果：退出码、apply_method、一行摘要与原因。 */
+    public record ApplyResult(int exitCode, String applyMethod, String summaryLine, String reason) {
     }
 
     private HotReloadCtl() {
@@ -357,6 +363,69 @@ public final class HotReloadCtl {
     }
 
     /**
+     * 检查已加载类与磁盘/override 字节是否一致（GET /stale，只读）。
+     */
+    public static ControlResponse stale(int port, String token)
+            throws IOException, InterruptedException {
+        return request("GET", "/stale", port, null, token);
+    }
+
+    /**
+     * 结构化失败诊断（GET /diagnose，只读）：last failure、rejected outcomes、failure hints、
+     * InitFix ledger 失败记录与重启建议。
+     */
+    public static ControlResponse diagnose(int port, String token)
+            throws IOException, InterruptedException {
+        return request("GET", "/diagnose", port, null, token);
+    }
+
+    /**
+     * 只读检视（GET /inspect）：类加载信息、tracked 实例数量、InitFix ledger，可选字段值。
+     */
+    public static ControlResponse inspect(String className, Integer instanceId, String field,
+                                          int port, String token)
+            throws IOException, InterruptedException {
+        StringBuilder query = new StringBuilder();
+        if (className != null && !className.isBlank()) {
+            query.append("className=").append(urlEncode(className));
+        }
+        if (instanceId != null) {
+            query.append(query.length() > 0 ? "&" : "").append("instanceId=").append(instanceId);
+        }
+        if (field != null && !field.isBlank()) {
+            query.append(query.length() > 0 ? "&" : "").append("field=").append(urlEncode(field));
+        }
+        String path = "/inspect" + (query.length() > 0 ? "?" + query : "");
+        return request("GET", path, port, null, token);
+    }
+
+    /**
+     * 枚举类或 Spring bean 的方法签名（GET /list-methods，只读）。
+     */
+    public static ControlResponse listMethods(String className, String bean, int port, String token)
+            throws IOException, InterruptedException {
+        StringBuilder query = new StringBuilder();
+        if (className != null && !className.isBlank()) {
+            query.append("className=").append(urlEncode(className));
+        }
+        if (bean != null && !bean.isBlank()) {
+            if (query.length() > 0) {
+                query.append("&");
+            }
+            query.append("bean=").append(urlEncode(bean));
+        }
+        return request("GET", "/list-methods?" + query, port, null, token);
+    }
+
+    private static String urlEncode(String text) {
+        try {
+            return java.net.URLEncoder.encode(text, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return text;
+        }
+    }
+
+    /**
      * 解析显式端口参数（1..65535），非法值抛出 IllegalArgumentException。
      */
     public static int parsePort(String raw) {
@@ -443,7 +512,11 @@ public final class HotReloadCtl {
             case "groovy" -> "groovy";
             case "sql" -> "sql";
             case "find-url", "find_url" -> "find-url";
+            case "list-methods", "list_methods" -> "list-methods";
             case "compile" -> "compile";
+            case "apply" -> "apply";
+            case "wait" -> "wait";
+            case "setup", "install" -> "setup";
             default -> null;
         };
     }
@@ -485,6 +558,12 @@ public final class HotReloadCtl {
         boolean clear;
         String cwd;
         String argsJson;
+        boolean wait;
+        long timeoutMs = DEFAULT_TIMEOUT_MS;
+        boolean json;
+        String project;
+        boolean global;
+        String jar;
 
         List<Integer> resolvePorts() {
             if (!optionPorts.isEmpty()) {
@@ -501,7 +580,7 @@ public final class HotReloadCtl {
         for (int i = 1; i < args.length; i++) {
             String arg = args[i];
             if (endOfOptions) {
-                if ("compile".equals(action)) {
+                if ("compile".equals(action) || "apply".equals(action)) {
                     options.commandArgs.add(arg);
                 } else {
                     options.positionals.add(arg);
@@ -569,9 +648,36 @@ public final class HotReloadCtl {
                 options.clear = true;
                 continue;
             }
+            if ("--wait".equals(arg)) {
+                if (!"compile".equals(action) && !"apply".equals(action) && !"wait".equals(action)) {
+                    throw new UsageException("--wait is only supported by compile/apply/wait");
+                }
+                options.wait = true;
+                continue;
+            }
+            if ("--timeout".equals(arg)) {
+                if (!"compile".equals(action) && !"apply".equals(action) && !"wait".equals(action)) {
+                    throw new UsageException("--timeout is only supported by compile/apply/wait");
+                }
+                String value = requireOptionValue(args, i, "--timeout");
+                i++;
+                options.timeoutMs = parseTimeout(value);
+                continue;
+            }
+            if (arg.startsWith("--timeout=")) {
+                if (!"compile".equals(action) && !"apply".equals(action) && !"wait".equals(action)) {
+                    throw new UsageException("--timeout is only supported by compile/apply/wait");
+                }
+                options.timeoutMs = parseTimeout(arg.substring("--timeout=".length()));
+                continue;
+            }
+            if ("--json".equals(arg)) {
+                options.json = true;
+                continue;
+            }
             if ("--cwd".equals(arg)) {
-                if (!"compile".equals(action)) {
-                    throw new UsageException("--cwd is only supported by compile");
+                if (!"compile".equals(action) && !"apply".equals(action)) {
+                    throw new UsageException("--cwd is only supported by compile/apply");
                 }
                 String value = requireOptionValue(args, i, "--cwd");
                 i++;
@@ -582,8 +688,8 @@ public final class HotReloadCtl {
                 continue;
             }
             if (arg.startsWith("--cwd=")) {
-                if (!"compile".equals(action)) {
-                    throw new UsageException("--cwd is only supported by compile");
+                if (!"compile".equals(action) && !"apply".equals(action)) {
+                    throw new UsageException("--cwd is only supported by compile/apply");
                 }
                 String value = arg.substring("--cwd=".length());
                 if (value.isBlank()) {
@@ -605,6 +711,49 @@ public final class HotReloadCtl {
                     throw new UsageException("--args is only supported by invoke");
                 }
                 options.argsJson = arg.substring("--args=".length());
+                continue;
+            }
+            if ("--project".equals(arg)) {
+                if (!"setup".equals(action)) {
+                    throw new UsageException("--project is only supported by setup/install");
+                }
+                options.project = requireOptionValue(args, i, "--project").trim();
+                if (options.project.isBlank()) {
+                    throw new UsageException("project must not be empty");
+                }
+                i++;
+                continue;
+            }
+            if (arg.startsWith("--project=")) {
+                if (!"setup".equals(action)) {
+                    throw new UsageException("--project is only supported by setup/install");
+                }
+                options.project = arg.substring("--project=".length()).trim();
+                if (options.project.isBlank()) {
+                    throw new UsageException("project must not be empty");
+                }
+                continue;
+            }
+            if ("--global".equals(arg)) {
+                if (!"setup".equals(action)) {
+                    throw new UsageException("--global is only supported by setup/install");
+                }
+                options.global = true;
+                continue;
+            }
+            if ("--jar".equals(arg)) {
+                if (!"setup".equals(action)) {
+                    throw new UsageException("--jar is only supported by setup/install");
+                }
+                options.jar = requireOptionValue(args, i, "--jar").trim();
+                i++;
+                continue;
+            }
+            if (arg.startsWith("--jar=")) {
+                if (!"setup".equals(action)) {
+                    throw new UsageException("--jar is only supported by setup/install");
+                }
+                options.jar = arg.substring("--jar=".length()).trim();
                 continue;
             }
             if (arg.startsWith("--")) {
@@ -689,6 +838,21 @@ public final class HotReloadCtl {
                     }
                 }
             }
+            case "apply", "wait" -> {
+                if (positionals.size() > 1) {
+                    throw new UsageException("too many arguments");
+                }
+                if (positionals.size() == 1) {
+                    if (options.sawPortOption || options.sawPortsOption) {
+                        throw new UsageException("port specified more than once");
+                    }
+                    try {
+                        options.optionPorts.add(parsePort(positionals.get(0)));
+                    } catch (IllegalArgumentException e) {
+                        throw new UsageException("invalid port: " + e.getMessage());
+                    }
+                }
+            }
             case "groovy" -> {
                 if (positionals.isEmpty()) {
                     throw new UsageException("missing required argument: <script>");
@@ -704,6 +868,19 @@ public final class HotReloadCtl {
                     throw new UsageException("missing required argument: <url>");
                 }
                 if (positionals.size() > 2) {
+                    throw new UsageException("too many arguments");
+                }
+            }
+            case "list-methods" -> {
+                if (positionals.isEmpty()) {
+                    throw new UsageException("missing required argument: <className|beanName>");
+                }
+                if (positionals.size() > 1) {
+                    throw new UsageException("too many arguments");
+                }
+            }
+            case "setup" -> {
+                if (!positionals.isEmpty()) {
                     throw new UsageException("too many arguments");
                 }
             }
@@ -761,7 +938,13 @@ public final class HotReloadCtl {
             case "sql" -> callPorts(ports, options.clear ? "/sql/clear" : "/sql",
                     port -> sql(options.clear, port, token), out, err);
             case "find-url" -> executeFindUrl(options, out, err);
-            case "compile" -> executeCompile(options, ports, token, out, err, buildRunner);
+            case "list-methods" -> executeListMethods(options, ports, token, out, err);
+            case "compile" -> options.wait
+                    ? executeApply(options, ports, token, out, err, buildRunner)
+                    : executeCompile(options, ports, token, out, err, buildRunner);
+            case "apply" -> executeApply(options, ports, token, out, err, buildRunner);
+            case "wait" -> executeWait(options, ports, token, out, err);
+            case "setup" -> executeSetup(options, out, err);
             default -> {
                 err.println("[hotreload-ctl] unknown command: " + action);
                 yield 2;
@@ -833,6 +1016,235 @@ public final class HotReloadCtl {
         }
         return callPorts(ports, "/status",
                 port -> request("GET", "/status", port, null, token), out, err);
+    }
+
+    /**
+     * apply 子命令：执行构建命令（默认 {@code mvn -q -DskipTests compile}，可用 {@code -- <cmd...>} 覆盖），
+     * 构建成功后触发 rescan 并等待重载完成，根据结果输出 apply_method 与退出码。
+     */
+    private static int executeApply(CliOptions options, List<Integer> ports, String token,
+                                    PrintStream out, PrintStream err, BuildRunner buildRunner) {
+        int port = ports.get(0);
+        List<String> command = buildCompileCommand(options.commandArgs);
+        Path cwd = null;
+        if (options.cwd != null) {
+            cwd = Path.of(options.cwd).toAbsolutePath().normalize();
+            if (!Files.isDirectory(cwd)) {
+                err.println("[hotreload-ctl] working directory does not exist: " + cwd);
+                return 1;
+            }
+        }
+        int buildCode;
+        try {
+            buildCode = buildRunner.run(command, cwd, DISCARD, err);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            err.println("[hotreload-ctl] build command interrupted");
+            return 1;
+        } catch (IOException | RuntimeException e) {
+            err.println("[hotreload-ctl] cannot run build command " + String.join(" ", command)
+                    + ": " + describe(e));
+            return 1;
+        }
+        if (buildCode != 0) {
+            err.println("[hotreload-ctl] build command failed with exit code " + buildCode);
+            return 1;
+        }
+        ApplyResult result = awaitOneResult(port, token, options.timeoutMs, err);
+        return emitApplyResult(result, out, err, options.json);
+    }
+
+    /**
+     * wait 子命令：触发一次 rescan 并等待重载完成（不编译）。
+     */
+    private static int executeWait(CliOptions options, List<Integer> ports, String token,
+                                   PrintStream out, PrintStream err) {
+        int port = ports.get(0);
+        ApplyResult result = awaitOneResult(port, token, options.timeoutMs, err);
+        return emitApplyResult(result, out, err, options.json);
+    }
+
+    /**
+     * setup/install 子命令：写入/合并官方 Skill 与 MCP 配置，幂等且不覆盖已有其它配置；
+     * {@code --global} 时打印 Claude Code / Codex / Cursor 一键配置命令。不依赖联网。
+     */
+    private static int executeSetup(CliOptions options, PrintStream out, PrintStream err) {
+        if (options.global) {
+            return SkillInstaller.printGlobalCommands(options.jar, out, err);
+        }
+        Path project = options.project == null || options.project.isBlank()
+                ? Path.of("").toAbsolutePath().normalize()
+                : Path.of(options.project).toAbsolutePath().normalize();
+        if (!Files.isDirectory(project)) {
+            err.println("[hotreload-ctl] project directory does not exist: " + project);
+            return 1;
+        }
+        String devJar = SkillInstaller.locateDevJar(options.jar);
+        if (devJar == null) {
+            err.println("[hotreload-ctl] cannot locate hotreload-dev jar; pass --jar <path> or build hotreload-dev first");
+            return 1;
+        }
+        return SkillInstaller.install(project, devJar, out, err);
+    }
+
+    /**
+     * 编译结果转 apply 流程：编译失败直接返回 compile-failed，否则触发 + 等待。
+     */
+    static ApplyResult finishApply(int buildCode, int port, String token, long timeoutMs) {
+        if (buildCode != 0) {
+            return new ApplyResult(1, "compile-failed", "apply_method=compile-failed",
+                    "build exit code " + buildCode);
+        }
+        return awaitOneResult(port, token, timeoutMs, null);
+    }
+
+    /**
+     * 对单个端口触发 rescan 并等待重载完成，解析 /await 响应判定 apply_method。
+     * 先 GET /status 捕获当前 generation 作为基线（避免 flush 早于 await 到达导致漏等）。
+     */
+    static ApplyResult awaitOneResult(int port, String token, long timeoutMs, PrintStream err) {
+        long baseGeneration = currentGeneration(port, token);
+        ControlResponse trigger;
+        try {
+            trigger = request("POST", "/trigger", port, null, token);
+        } catch (IOException | InterruptedException e) {
+            return new ApplyResult(3, "timeout", "apply_method=timeout", "cannot connect to control endpoint: " + describe(e));
+        }
+        if (!trigger.ok()) {
+            return new ApplyResult(3, "timeout", "apply_method=timeout",
+                    "trigger HTTP " + trigger.statusCode() + ": " + trigger.body());
+        }
+        long generation = baseGeneration + 1;
+        String body = "{\"generation\":" + generation + ",\"timeoutMs\":" + timeoutMs + "}";
+        ControlResponse awaitResponse;
+        try {
+            awaitResponse = request("POST", "/await", port, body, token);
+        } catch (IOException | InterruptedException e) {
+            return new ApplyResult(3, "timeout", "apply_method=timeout", "cannot connect to control endpoint: " + describe(e));
+        }
+        if (!awaitResponse.ok()) {
+            return new ApplyResult(3, "timeout", "apply_method=timeout",
+                    "await HTTP " + awaitResponse.statusCode() + ": " + awaitResponse.body());
+        }
+        Map<String, Object> json;
+        try {
+            json = awaitObject(Json.parse(awaitResponse.body()));
+        } catch (RuntimeException e) {
+            return new ApplyResult(3, "timeout", "apply_method=timeout", "bad await response: " + awaitResponse.body());
+        }
+        boolean completed = boolValue(json, "completed");
+        int applied = intValue(json, "applied");
+        int skipped = intValue(json, "skipped");
+        int rejected = intValue(json, "rejected");
+        boolean restartRequested = boolValue(json, "restartRequested");
+        String reason = stringValue(json, "reason");
+        String method;
+        if (!completed) {
+            method = "timeout";
+        } else if (restartRequested) {
+            method = "fast-restart";
+        } else if (rejected > 0) {
+            method = "refused";
+        } else if (applied > 0) {
+            method = "hot-swap";
+        } else {
+            method = "no-change";
+        }
+        int code = "refused".equals(method) ? 2 : "timeout".equals(method) ? 3 : 0;
+        String line = "apply_method=" + method + (reason == null || reason.isEmpty() ? "" : " reason=" + reason);
+        return new ApplyResult(code, method, line, reason == null ? "" : reason);
+    }
+
+    /**
+     * 输出 apply 结果：默认一行摘要，--json 时输出 JSON 对象；返回退出码。
+     */
+    private static int emitApplyResult(ApplyResult result, PrintStream out, PrintStream err, boolean json) {
+        if (json) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("apply_method", result.applyMethod());
+            payload.put("exit_code", result.exitCode());
+            payload.put("summary", result.summaryLine());
+            payload.put("reason", result.reason());
+            out.println(Json.stringify(payload));
+        } else {
+            out.println(result.summaryLine());
+        }
+        return result.exitCode();
+    }
+
+    /**
+     * 执行编译并等待重载完成（供 MCP 复用）：编译失败返回 compile-failed，否则触发 + 等待。
+     */
+    public static ApplyResult apply(List<String> buildCommand, Path cwd, int port, String token,
+                                    long timeoutMs, PrintStream err) {
+        if (buildCommand == null || buildCommand.isEmpty()) {
+            buildCommand = DEFAULT_COMPILE_COMMAND;
+        }
+        int buildCode;
+        try {
+            buildCode = runBuildProcess(buildCommand, cwd, DISCARD, err);
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            return new ApplyResult(1, "compile-failed", "apply_method=compile-failed",
+                    "cannot run build: " + describe(e));
+        }
+        return finishApply(buildCode, port, token, timeoutMs);
+    }
+
+    /**
+     * 触发一次 rescan 并等待重载完成（供 MCP 复用）。
+     */
+    public static ApplyResult wait(int port, String token, long timeoutMs) {
+        return awaitOneResult(port, token, timeoutMs, null);
+    }
+
+    private static long parseTimeout(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new UsageException("timeout must not be empty");
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException e) {
+            throw new UsageException("invalid --timeout: " + raw);
+        }
+    }
+
+    private static long currentGeneration(int port, String token) {
+        try {
+            ControlResponse status = request("GET", "/status", port, null, token);
+            if (status.ok()) {
+                Map<String, Object> json = awaitObject(Json.parse(status.body()));
+                Object gen = json.get("generation");
+                if (gen instanceof Number number) {
+                    return number.longValue();
+                }
+            }
+        } catch (IOException | InterruptedException | RuntimeException ignored) {
+            // /status 不可用时基线为 0，退化为「等待下一次 flush」
+        }
+        return 0L;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> awaitObject(Object parsed) {
+        if (!(parsed instanceof Map<?, ?> map)) {
+            throw new IllegalStateException("await response is not a JSON object: " + parsed);
+        }
+        return (Map<String, Object>) map;
+    }
+
+    private static boolean boolValue(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        return value instanceof Boolean bool && bool;
+    }
+
+    private static int intValue(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        return value instanceof Number number ? number.intValue() : 0;
+    }
+
+    private static String stringValue(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        return value == null ? "" : String.valueOf(value);
     }
 
     /**
@@ -916,6 +1328,16 @@ public final class HotReloadCtl {
         }
     }
 
+    private static int executeListMethods(CliOptions options, List<Integer> ports, String token,
+                                           PrintStream out, PrintStream err) {
+        String target = options.positionals.get(0);
+        boolean isBean = target.startsWith("@");
+        String bean = isBean ? target.substring(1).trim() : null;
+        String className = isBean ? null : target;
+        return callPorts(ports, "/list-methods",
+                port -> listMethods(className, bean, port, token), out, err);
+    }
+
     @FunctionalInterface
     private interface PortCall {
         ControlResponse call(int port) throws IOException, InterruptedException;
@@ -969,18 +1391,31 @@ public final class HotReloadCtl {
                   invoke <className|@beanName> <method> [port] --args '[...]'
                                                         调用指定类或 Spring bean 的方法（/invoke）
                   compile [port] [--cwd <dir>] [-- <build command...>]
-                                                        执行构建后触发 /trigger 并打印 /status JSON
+                                                执行构建后触发 /trigger 并打印 /status JSON
+                  apply [port] [--cwd <dir>] [--timeout <ms>] [--json] [-- <build command...>]
+                                                编译 + 触发 + 等待重载完成，输出 apply_method 一行摘要
+                  wait [port] [--timeout <ms>] [--json]
+                                                触发 rescan 并等待重载完成，输出 apply_method
                   groovy <script>                       执行 Groovy 脚本（/groovy）
                   sql [--clear]                         查看 SQL 记录（/sql）或清理记录（/sql/clear）
                   find-url <url> [sourceDir]            在本地源码中定位匹配的 controller 方法与 file:line
+                  list-methods <className|@beanName>     枚举类或 Spring bean 的方法签名（/list-methods）
+                  setup|install [--project <dir>] [--jar <path>] [--global]
+                                                写入/合并官方 Skill 与 MCP 配置（幂等，不联网）
 
                 Options:
                   --port <port>        指定单个控制接口端口
                   --ports p1,p2,...    依次发送到多个控制接口端口（任一失败返回 1）
                   --token <token>      控制接口 token（也可用系统属性/环境变量 HOTRELOAD_CONTROL_TOKEN）
                   --clear              sql 命令：清理 SQL 记录
-                  --cwd <dir>          compile 命令：构建工作目录（默认当前目录）
+                  --cwd <dir>          compile/apply 命令：构建工作目录（默认当前目录）
                   --args <json>        invoke 命令：JSON 数组形式的参数（保留数字/布尔/null）
+                  --wait               compile 命令：构建后等待重载完成（等价于 apply）
+                  --timeout <ms>       apply/wait/compile --wait：等待重载完成的超时毫秒（默认 15000）
+                  --json               apply/wait：以 JSON 对象输出结果（默认一行 apply_method=... 摘要）
+
+                apply_method 语义：hot-swap（成功热替换）/ no-change（无需变更）/ fast-restart（触发快速重启）
+                                  / refused（被拒绝需重启，退出码 2）/ timeout（超时或连接失败，退出码 3）
 
                 Port resolution: [port] / --port > system property HOTRELOAD_CONTROL_PORT / hotreload.control-port
                                  > environment variable HOTRELOAD_CONTROL_PORT > default 17865""");

@@ -14,7 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class TrackedInstancesTest {
 
-    private static final class Sample {
+    static class Sample {
         private final int id;
 
         private Sample(int id) {
@@ -81,5 +81,28 @@ class TrackedInstancesTest {
         assertFalse(TrackedInstances.hasTracked(null));
         assertTrue(TrackedInstances.snapshot(null).isEmpty());
         assertEquals(0, TrackedInstances.count(null));
+    }
+
+    @Test
+    void snapshotForCoversTrackedSubclassInstances() {
+        Class<?> base = Sample.class;
+        TrackedInstances.clear(base);
+        Sample baseInstance = new Sample(1);
+        TrackedInstances.register(baseInstance);
+
+        SubClass sub = new SubClass(2);
+        TrackedInstances.register(sub);
+
+        List<Object> snapshot = TrackedInstances.snapshotFor(base);
+        assertTrue(snapshot.contains(baseInstance), "应包含基类自身实例");
+        assertTrue(snapshot.contains(sub), "应包含已跟踪子类实例");
+        assertEquals(2, snapshot.size());
+        TrackedInstances.clear(base);
+    }
+
+    private static final class SubClass extends Sample {
+        private SubClass(int id) {
+            super(id);
+        }
     }
 }

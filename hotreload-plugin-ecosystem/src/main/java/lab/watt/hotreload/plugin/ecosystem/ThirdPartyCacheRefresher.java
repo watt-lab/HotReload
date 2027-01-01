@@ -15,9 +15,10 @@ import java.util.Map;
  *
  * <p>覆盖目标（全部使用类存在守卫 + declared field 反射，缺失库或字段版本不匹配时安全跳过）：</p>
  * <ul>
- *     <li><b>Jackson 2.x</b>（以及存在时的 Jackson 3 {@code tools.jackson} best-effort）：
- *     跟踪的 ObjectMapper 实例（{@code _rootDeserializers}、{@code _typeFactory._typeCache}、
- *     {@code _serializerProvider._serializerCache}、{@code _deserializationContext._cache}）
+ *     <li><b>Jackson 2.x</b>（以及存在时的 Jackson 3 {@code tools.jackson}）：跟踪的 ObjectMapper 实例
+ *     （{@code _rootDeserializers}、{@code _typeFactory._typeCache}、Jackson 2 的
+ *     {@code _serializerProvider._serializerCache} / {@code _deserializationContext._cache}，
+ *     Jackson 3 的 {@code _serializationContexts} / {@code _deserializationContexts} flush 方法）
  *     + 全局默认 {@code TypeFactory} 缓存</li>
  *     <li><b>Fastjson2</b>：{@code JSONFactory} 默认 {@code ObjectReaderProvider}/
  *     {@code ObjectWriterProvider} 的 {@code clear()}（不可用时回退清缓存字段）+ 静态 last-reader 缓存</li>
@@ -26,6 +27,8 @@ import java.util.Map;
  *     （不清 ConverterRegistry 以免丢失用户自定义转换器）</li>
  *     <li><b>EasyExcel</b>：{@code ClassUtils} 的 {@code FIELD_CACHE}/{@code CLASS_CONTENT_CACHE}/
  *     {@code CONTENT_CACHE} + {@code removeThreadLocalCache()}</li>
+ *     <li><b>MapStruct</b>：{@code Mappers} 无运行时静态缓存（生成实现类为编译期产物），守卫安全跳过；
+ *     生成实现类变更由类重定义覆盖，无需清理缓存</li>
  * </ul>
  *
  * <p>每个库独立 try/catch 隔离；单项失败不影响其它库与主流程。</p>
@@ -42,6 +45,7 @@ final class ThirdPartyCacheRefresher {
     private static final String HUTOOL_BEAN_DESC_CACHE = "cn.hutool.core.bean.BeanDescCache";
     private static final String HUTOOL_BEAN_INFO_CACHE = "cn.hutool.core.bean.BeanInfoCache";
     private static final String EASYEXCEL_CLASS_UTILS = "com.alibaba.excel.util.ClassUtils";
+    private static final String MAPSTRUCT_MAPPERS = "org.mapstruct.factory.Mappers";
 
     private static final String[] FASTJSON2_CACHE_FIELDS = {
             "cache", "cacheFieldBased", "cacheFieldNamesSorted", "cacheFieldNamesSortedFieldBased",
@@ -86,6 +90,11 @@ final class ThirdPartyCacheRefresher {
         } catch (Throwable t) {
             HotReloadLog.debug("[ecosystem] EasyExcel cache cleanup skipped: " + t);
         }
+        try {
+            clearMapStruct();
+        } catch (Throwable t) {
+            HotReloadLog.debug("[ecosystem] MapStruct cleanup skipped: " + t);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -121,19 +130,33 @@ final class ThirdPartyCacheRefresher {
         Object typeFactory = readField(mapper, "_typeFactory");
         cleared |= clearCacheField(typeFactory, "_typeCache");
 
-        Object serializerProvider = readField(mapper, "_serializerProvider");
-        Object serializerCache = readField(serializerProvider, "_serializerCache");
-        if (serializerCache != null) {
-            cleared |= invokeNoArg(serializerCache, "flush");
-            cleared |= clearCacheField(serializerCache, "_sharedMap");
-        }
+        // Jackson 3（tools.jackson）字段名与 flush 入口与 Jackson 2 不同：
+        // _serializationContexts / _deserializationContexts 上直接暴露 flushCachedSerializers / flushCachedDeserializers
+        boolean jackson3 = hasDeclaredField(mapper.getClass(), "_serializationContexts");
+        if (jackson3) {
+            Object serializationContexts = readField(mapper, "_serializationContexts");
+            if (serializationContexts != null) {
+                cleared |= invokeNoArg(serializationContexts, "flushCachedSerializers");
+            }
+            Object deserializationContexts = readField(mapper, "_deserializationContexts");
+            if (deserializationContexts != null) {
+                cleared |= invokeNoArg(deserializationContexts, "flushCachedDeserializers");
+            }
+        } else {
+            Object serializerProvider = readField(mapper, "_serializerProvider");
+            Object serializerCache = readField(serializerProvider, "_serializerCache");
+            if (serializerCache != null) {
+                cleared |= invokeNoArg(serializerCache, "flush");
+                cleared |= clearCacheField(serializerCache, "_sharedMap");
+            }
 
-        Object deserializationContext = readField(mapper, "_deserializationContext");
-        Object deserializerCache = readField(deserializationContext, "_cache");
-        if (deserializerCache != null) {
-            cleared |= invokeNoArg(deserializerCache, "flushCachedDeserializers");
-            cleared |= clearCacheField(deserializerCache, "_cachedDeserializers");
-            cleared |= clearMapField(deserializerCache, "_incompleteDeserializers");
+            Object deserializationContext = readField(mapper, "_deserializationContext");
+            Object deserializerCache = readField(deserializationContext, "_cache");
+            if (deserializerCache != null) {
+                cleared |= invokeNoArg(deserializerCache, "flushCachedDeserializers");
+                cleared |= clearCacheField(deserializerCache, "_cachedDeserializers");
+                cleared |= clearMapField(deserializerCache, "_incompleteDeserializers");
+            }
         }
         return cleared;
     }
@@ -147,6 +170,10 @@ final class ThirdPartyCacheRefresher {
             Object factory = invokeStaticObject(typeFactoryClass, "defaultInstance");
             if (factory == null) {
                 factory = readStaticField(typeFactoryClass, "instance");
+            }
+            if (factory == null) {
+                // Jackson 3（tools.jackson）默认实例工厂方法为 createDefaultInstance()
+                factory = invokeStaticObject(typeFactoryClass, "createDefaultInstance");
             }
             return clearCacheField(factory, "_typeCache");
         } catch (Throwable t) {
@@ -310,6 +337,46 @@ final class ThirdPartyCacheRefresher {
     }
 
     // ------------------------------------------------------------------
+    // MapStruct
+    // ------------------------------------------------------------------
+
+    /**
+     * MapStruct 无运行时静态缓存：{@code Mappers} 通过 ServiceLoader 发现编译期生成的实现类，
+     * 实现类为普通类，字段/方法变更由类重定义覆盖。这里仅做类存在守卫，确认加载不破坏 MapStruct；
+     * 若未来版本暴露静态生成映射缓存，则在此 best-effort 清理。
+     */
+    private static void clearMapStruct() {
+        Class<?> mappersClass = loadClass(MAPSTRUCT_MAPPERS);
+        if (mappersClass == null) {
+            HotReloadLog.debug("[ecosystem] MapStruct is not on the classpath, cleanup skipped");
+            return;
+        }
+        // 1.6.x 无静态生成映射缓存；防御性清理任意静态 Map 字段（未来版本兼容）
+        boolean cleared = false;
+        for (Class<?> current = mappersClass; current != null && current != Object.class;
+             current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                try {
+                    if (!Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) {
+                        continue;
+                    }
+                    field.setAccessible(true);
+                    Object value = field.get(null);
+                    if (value instanceof Map<?, ?> map) {
+                        map.clear();
+                        cleared = true;
+                    }
+                } catch (Throwable ignored) {
+                    // 单个静态字段不可读时跳过
+                }
+            }
+        }
+        if (cleared) {
+            HotReloadLog.debug("[ecosystem] cleared MapStruct static mapper cache");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 反射辅助
     // ------------------------------------------------------------------
 
@@ -363,6 +430,13 @@ final class ThirdPartyCacheRefresher {
             }
         }
         return null;
+    }
+
+    /**
+     * 判断类型（含父类）是否声明指定字段，用于区分 Jackson 2 / Jackson 3 的字段命名差异。
+     */
+    private static boolean hasDeclaredField(Class<?> type, String name) {
+        return findField(type, name) != null;
     }
 
     private static Object readField(Object target, String name) {

@@ -19,7 +19,11 @@ public final class HotReloadLog {
         DEBUG, INFO, WARN, ERROR
     }
 
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+    private static final String ANSI_RESET = "\u001b[0m";
+    private static final String ANSI_CYAN = "\u001b[36m";
+    private static final String ANSI_GRAY = "\u001b[90m";
+    private static final boolean COLOR_ENABLED = detectColor();
 
     private static volatile Level threshold = Level.INFO;
     private static volatile PrintWriter fileWriter;
@@ -79,20 +83,29 @@ public final class HotReloadLog {
         if (level.ordinal() < threshold.ordinal()) {
             return;
         }
-        StringBuilder line = new StringBuilder(128);
-        line.append("[HotReload] ")
-                .append(TIME_FORMAT.format(LocalDateTime.now()))
+        String time = TIME_FORMAT.format(LocalDateTime.now());
+        String thread = Thread.currentThread().getName();
+        StringBuilder plain = new StringBuilder(128);
+        plain.append("[HotReload] ")
+                .append(time)
                 .append(' ').append(level)
-                .append(" [").append(Thread.currentThread().getName()).append("] ")
+                .append(" [").append(thread).append("] ")
                 .append(message);
         if (t != null) {
-            line.append(" -> ").append(t.getClass().getName()).append(": ").append(t.getMessage());
+            plain.append(" -> ").append(t.getClass().getName()).append(": ").append(t.getMessage());
         }
-        String text = line.toString();
+        String text = plain.toString();
+        String consoleText = COLOR_ENABLED
+                ? ANSI_CYAN + "[HotReload]" + ANSI_RESET + ' '
+                + ANSI_GRAY + time + ANSI_RESET + ' '
+                + levelColor(level) + level + ANSI_RESET
+                + " [" + thread + "] " + message
+                + (t != null ? " -> " + t.getClass().getName() + ": " + t.getMessage() : "")
+                : text;
         if (level.ordinal() >= Level.WARN.ordinal()) {
-            System.err.println(text);
+            System.err.println(consoleText);
         } else {
-            System.out.println(text);
+            System.out.println(consoleText);
         }
         PrintWriter writer = fileWriter;
         if (writer != null) {
@@ -101,5 +114,32 @@ public final class HotReloadLog {
                 t.printStackTrace(writer);
             }
         }
+    }
+
+    private static String levelColor(Level level) {
+        return switch (level) {
+            case DEBUG -> ANSI_GRAY;
+            case INFO -> "\u001b[32m";
+            case WARN -> "\u001b[33m";
+            case ERROR -> "\u001b[1;31m";
+        };
+    }
+
+    private static boolean detectColor() {
+        String property = System.getProperty("hotreload.color", "").trim();
+        if ("false".equalsIgnoreCase(property) || "never".equalsIgnoreCase(property)) {
+            return false;
+        }
+        if ("true".equalsIgnoreCase(property) || "always".equalsIgnoreCase(property)) {
+            return true;
+        }
+        if (System.getenv("NO_COLOR") != null) {
+            return false;
+        }
+        String term = System.getenv("TERM");
+        if (term != null && "dumb".equalsIgnoreCase(term)) {
+            return false;
+        }
+        return System.console() != null;
     }
 }

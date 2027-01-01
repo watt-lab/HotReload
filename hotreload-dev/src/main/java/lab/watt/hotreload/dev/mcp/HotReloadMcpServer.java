@@ -10,12 +10,17 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 基于 stdio 的 MCP（Model Context Protocol）最小实现：按行分隔的 JSON-RPC 2.0，消息体单行 JSON，
@@ -33,6 +38,17 @@ public final class HotReloadMcpServer {
     public static final String PROTOCOL_VERSION = "2024-11-05";
     /** MCP server 名称。 */
     public static final String SERVER_NAME = "hotreload-mcp";
+    /** apply/wait 默认等待超时（毫秒）。 */
+    static final long DEFAULT_TIMEOUT_MS = 15000L;
+    /** 证据/控制工具单次调用 watchdog 超时（毫秒）：超时返回工具错误，不无限阻塞 stdio 线程。 */
+    static volatile long DEFAULT_TOOL_TIMEOUT_MS = 30_000L;
+    /** watchdog 专用线程池：守护线程，单次调用超时后中断底层任务，避免 stdio 处理线程被永久阻塞。 */
+    private static final ExecutorService WATCHDOG =
+            Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "hotreload-mcp-watchdog");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     /**
      * 调用控制接口的客户端抽象，默认使用 {@link HotReloadCtl#send(String, int)}，测试可注入替身。
@@ -66,15 +82,43 @@ public final class HotReloadMcpServer {
         default HotReloadCtl.ControlResponse sql(boolean clear, int port, String token) throws Exception {
             return HotReloadCtl.sql(clear, port, token);
         }
+
+        /** 编译 + 触发 + 等待重载完成（默认真实进程 + HTTP）。 */
+        default HotReloadCtl.ApplyResult apply(List<String> buildCommand, Path cwd, int port,
+                                             String token, long timeoutMs, PrintStream err) throws Exception {
+            return HotReloadCtl.apply(buildCommand, cwd, port, token, timeoutMs, err);
+        }
+
+        /** 触发 + 等待重载完成（默认 HTTP）。 */
+        default HotReloadCtl.ApplyResult wait(int port, String token, long timeoutMs) throws Exception {
+            return HotReloadCtl.wait(port, token, timeoutMs);
+        }
+
+        /** 检查已加载类与磁盘/override 字节是否一致（GET /stale，只读）。 */
+        default HotReloadCtl.ControlResponse stale(int port, String token) throws Exception {
+            return HotReloadCtl.stale(port, token);
+        }
+
+        /** 结构化失败诊断（GET /diagnose，只读）。 */
+        default HotReloadCtl.ControlResponse diagnose(int port, String token) throws Exception {
+            return HotReloadCtl.diagnose(port, token);
+        }
+
+        /** 只读检视（GET /inspect）：类加载信息、tracked 实例数量、InitFix ledger，可选字段值。 */
+        default HotReloadCtl.ControlResponse inspect(String className, Integer instanceId, String field,
+                                                     int port, String token) throws Exception {
+            return HotReloadCtl.inspect(className, instanceId, field, port, token);
+        }
     }
 
     private final BufferedReader in;
     private final BufferedWriter out;
     private final ControlClient client;
     private final String version;
+    private final boolean readOnly;
 
     /**
-     * 使用默认控制接口客户端从给定输入流读取请求、向输出流写响应。
+     * 使用默认控制接口客户端从给定输入流读取请求、向输出流写响应（非只读）。
      */
     public HotReloadMcpServer(InputStream in, OutputStream out) {
         this(in, out, HotReloadCtl::send);
@@ -84,21 +128,47 @@ public final class HotReloadMcpServer {
      * 使用自定义控制接口客户端（供测试注入）。
      */
     public HotReloadMcpServer(InputStream in, OutputStream out, ControlClient client) {
-        this(in, out, client, serverVersion());
+        this(in, out, client, serverVersion(), false);
     }
 
     /**
      * 使用自定义客户端与版本号构造。
      */
     public HotReloadMcpServer(InputStream in, OutputStream out, ControlClient client, String version) {
+        this(in, out, client, version, false);
+    }
+
+    /**
+     * 使用自定义客户端、版本号与只读模式构造；{@code readOnly=true} 时拒绝写工具调用。
+     */
+    public HotReloadMcpServer(InputStream in, OutputStream out, ControlClient client, String version,
+                              boolean readOnly) {
         this.in = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
         this.out = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8));
         this.client = client;
         this.version = version == null || version.isBlank() ? "dev" : version;
+        this.readOnly = readOnly;
     }
 
     public static void main(String[] args) {
-        new HotReloadMcpServer(System.in, System.out).run();
+        boolean readOnly = resolveReadOnly(args);
+        new HotReloadMcpServer(System.in, System.out, HotReloadCtl::send,
+                serverVersion(), readOnly).run();
+    }
+
+    /**
+     * 解析只读模式：命令行 {@code --read-only} 或环境变量 {@code HOTRELOAD_MCP_READONLY=1}（或 true）。
+     */
+    static boolean resolveReadOnly(String[] args) {
+        if (args != null) {
+            for (String arg : args) {
+                if ("--read-only".equals(arg) || "--readonly".equals(arg)) {
+                    return true;
+                }
+            }
+        }
+        String env = System.getenv("HOTRELOAD_MCP_READONLY");
+        return "1".equals(env) || "true".equalsIgnoreCase(env);
     }
 
     /**
@@ -218,6 +288,43 @@ public final class HotReloadMcpServer {
                         "url", stringProperty("请求 URL 或路径，支持 {id} 路径变量匹配，忽略 query"),
                         "sourceDir", stringProperty("源码目录（可选；默认 src/main/java，不存在时回退当前目录）")),
                 List.of("url")));
+        tools.add(toolWithSchema("hotreload_apply",
+                "编译 + 触发 + 等待重载完成，返回 apply_method 摘要（hot-swap/no-change/fast-restart/refused/timeout）。",
+                propsWith(
+                        "buildCommand", stringArrayProperty("自定义构建命令数组（可选；默认 mvn -q -DskipTests compile）"),
+                        "cwd", stringProperty("构建工作目录（可选）"),
+                        "timeoutMs", integerProperty("等待重载完成的超时毫秒（可选，默认 15000）"),
+                        "port", portProperty(),
+                        "token", tokenProperty()),
+                List.of()));
+        tools.add(toolWithSchema("hotreload_wait",
+                "触发 rescan 并等待重载完成（不编译），返回 apply_method 摘要。",
+                propsWith(
+                        "timeoutMs", integerProperty("等待重载完成的超时毫秒（可选，默认 15000）"),
+                        "port", portProperty(),
+                        "token", tokenProperty()),
+                List.of()));
+        tools.add(toolWithSchema("hotreload_check_stale",
+                "检查已加载类与磁盘/override 字节是否一致，返回 stale 类名、加载器、摘要或原因（只读）。",
+                propsWith(
+                        "port", portProperty(),
+                        "token", tokenProperty()),
+                List.of()));
+        tools.add(toolWithSchema("hotreload_diagnose",
+                "结构化失败诊断：last failure、rejected outcomes、failure hints、异常摘要/堆栈截断、InitFix ledger 失败记录与重启建议（只读）。",
+                propsWith(
+                        "port", portProperty(),
+                        "token", tokenProperty()),
+                List.of()));
+        tools.add(toolWithSchema("hotreload_inspect",
+                "只读检视：类加载信息、tracked 实例数量、InitFix ledger，可选读取指定实例字段值（异常隔离）。",
+                propsWith(
+                        "className", stringProperty("目标类全名（可选；省略时返回概要）"),
+                        "instanceId", integerProperty("tracked 实例序号（可选，从 0 起）"),
+                        "field", stringProperty("实例字段名（可选；与 instanceId 同时指定时读取该字段值）"),
+                        "port", portProperty(),
+                        "token", tokenProperty()),
+                List.of()));
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("tools", tools);
@@ -299,6 +406,13 @@ public final class HotReloadMcpServer {
         return property;
     }
 
+    private static Map<String, Object> integerProperty(String description) {
+        Map<String, Object> property = new LinkedHashMap<>();
+        property.put("type", "integer");
+        property.put("description", description);
+        return property;
+    }
+
     private String handleToolsCall(Object id, Object paramsRaw) {
         Map<?, ?> params = asMap(paramsRaw);
         if (params == null) {
@@ -320,6 +434,10 @@ public final class HotReloadMcpServer {
             case "hotreload_last_failure" -> "last-failure";
             default -> null;
         };
+        // 只读模式：拒绝写工具（含 legacy trigger），在 legacy 路由之前拦截
+        if (readOnly && isWriteTool(name, arguments)) {
+            return readOnlyReject(id, name);
+        }
         if (action != null) {
             return handleLegacyTool(id, action, arguments);
         }
@@ -330,11 +448,35 @@ public final class HotReloadMcpServer {
                 case "hotreload_groovy" -> handleGroovy(id, arguments);
                 case "hotreload_sql" -> handleSql(id, arguments);
                 case "hotreload_find_url" -> handleFindUrl(id, arguments);
+                case "hotreload_apply" -> handleApply(id, arguments);
+                case "hotreload_wait" -> handleWait(id, arguments);
+                case "hotreload_check_stale" -> handleStale(id, arguments);
+                case "hotreload_diagnose" -> handleDiagnose(id, arguments);
+                case "hotreload_inspect" -> handleInspect(id, arguments);
                 default -> errorResponse(id, -32602, "Unknown tool: " + name);
             };
         } catch (IllegalArgumentException e) {
             return errorResponse(id, -32602, "Invalid params: " + e.getMessage());
         }
+    }
+
+    /** 只读模式下视为写操作的写工具集合（trigger/apply/wait/push/invoke/groovy，sql clear）。 */
+    private static boolean isWriteTool(String name, Map<?, ?> arguments) {
+        return switch (name) {
+            case "hotreload_trigger", "hotreload_apply", "hotreload_wait",
+                 "hotreload_push", "hotreload_invoke", "hotreload_groovy" -> true;
+            case "hotreload_sql" -> Boolean.TRUE.equals(arguments.get("clear"));
+            default -> false;
+        };
+    }
+
+    /** 只读模式拒绝写工具：返回 isError=true 的工具结果（不执行任何写操作）。 */
+    private static String readOnlyReject(Object id, String name) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("content", List.of(textContent("只读模式（--read-only / HOTRELOAD_MCP_READONLY=1）已拒绝写工具调用: "
+                + name + "；仅允许 status/last_failure/check_stale/diagnose/inspect/find_url 等只读工具。")));
+        result.put("isError", true);
+        return resultResponse(id, result);
     }
 
     private String handleLegacyTool(Object id, String action, Map<?, ?> arguments) {
@@ -431,6 +573,137 @@ public final class HotReloadMcpServer {
         }
     }
 
+    private String handleApply(Object id, Map<?, ?> arguments) {
+        List<String> buildCommand = resolveStringArray(arguments, "buildCommand");
+        String cwdRaw = optionalString(arguments, "cwd");
+        Path cwd = cwdRaw == null ? null : Path.of(cwdRaw);
+        long timeoutMs = resolveLong(arguments, "timeoutMs", DEFAULT_TIMEOUT_MS);
+        int port = resolveToolPort(arguments);
+        String token = resolveToolToken(arguments);
+        HotReloadCtl.ApplyResult result;
+        try {
+            result = callWithWatchdog(() -> client.apply(buildCommand, cwd, port, token, timeoutMs,
+                    System.err), Math.max(timeoutMs, DEFAULT_TOOL_TIMEOUT_MS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return toolError(id, "请求被中断: " + describe(e));
+        } catch (Exception e) {
+            return toolError(id, "调用 hotreload_apply 失败（控制接口 http://" + HotReloadCtl.HOST + ":"
+                    + port + "，请确认应用已通过 -D" + HotReloadCtl.PORT_CONFIG_KEY + "=" + port
+                    + " 启动）: " + describe(e));
+        }
+        return applyToolResponse(id, result);
+    }
+
+    private String handleWait(Object id, Map<?, ?> arguments) {
+        long timeoutMs = resolveLong(arguments, "timeoutMs", DEFAULT_TIMEOUT_MS);
+        int port = resolveToolPort(arguments);
+        String token = resolveToolToken(arguments);
+        HotReloadCtl.ApplyResult result;
+        try {
+            result = callWithWatchdog(() -> client.wait(port, token, timeoutMs),
+                    Math.max(timeoutMs, DEFAULT_TOOL_TIMEOUT_MS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return toolError(id, "请求被中断: " + describe(e));
+        } catch (Exception e) {
+            return toolError(id, "调用 hotreload_wait 失败（控制接口 http://" + HotReloadCtl.HOST + ":"
+                    + port + "，请确认应用已通过 -D" + HotReloadCtl.PORT_CONFIG_KEY + "=" + port
+                    + " 启动）: " + describe(e));
+        }
+        return applyToolResponse(id, result);
+    }
+
+    private String handleStale(Object id, Map<?, ?> arguments) {
+        int port = resolveToolPort(arguments);
+        String token = resolveToolToken(arguments);
+        return executeControlTool(id, "hotreload_check_stale", port,
+                () -> client.stale(port, token));
+    }
+
+    private String handleDiagnose(Object id, Map<?, ?> arguments) {
+        int port = resolveToolPort(arguments);
+        String token = resolveToolToken(arguments);
+        return executeControlTool(id, "hotreload_diagnose", port,
+                () -> client.diagnose(port, token));
+    }
+
+    private String handleInspect(Object id, Map<?, ?> arguments) {
+        String className = optionalString(arguments, "className");
+        Integer instanceId = resolveOptionalInt(arguments, "instanceId");
+        String field = optionalString(arguments, "field");
+        int port = resolveToolPort(arguments);
+        String token = resolveToolToken(arguments);
+        return executeControlTool(id, "hotreload_inspect", port,
+                () -> client.inspect(className, instanceId, field, port, token));
+    }
+
+    private static Integer resolveOptionalInt(Map<?, ?> arguments, String key) {
+        Object raw = arguments.get(key);
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof Number number) {
+            return number.intValue();
+        }
+        if (raw instanceof String text && !text.isBlank()) {
+            try {
+                return Integer.parseInt(text.trim());
+            } catch (NumberFormatException ignored) {
+                // 落到 null：仅返回类信息
+            }
+        }
+        return null;
+    }
+
+    private static String applyToolResponse(Object id, HotReloadCtl.ApplyResult result) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("content", List.of(textContent(result.summaryLine())));
+        payload.put("isError", result.exitCode() != 0);
+        payload.put("applyMethod", result.applyMethod());
+        payload.put("exitCode", result.exitCode());
+        return resultResponse(id, payload);
+    }
+
+    private static List<String> resolveStringArray(Map<?, ?> arguments, String key) {
+        Object raw = arguments.get(key);
+        if (raw == null) {
+            return List.of();
+        }
+        if (!(raw instanceof List<?> list)) {
+            throw new IllegalArgumentException(key + " must be an array");
+        }
+        List<String> result = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item instanceof String text) {
+                result.add(text);
+            } else if (item instanceof Number || item instanceof Boolean) {
+                result.add(String.valueOf(item));
+            } else {
+                throw new IllegalArgumentException(key + " elements must be strings");
+            }
+        }
+        return result;
+    }
+
+    private static long resolveLong(Map<?, ?> arguments, String key, long fallback) {
+        Object raw = arguments.get(key);
+        if (raw == null) {
+            return fallback;
+        }
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw instanceof String text) {
+            try {
+                return Long.parseLong(text.trim());
+            } catch (NumberFormatException ignored) {
+                // 落到回退值
+            }
+        }
+        return fallback;
+    }
+
     @FunctionalInterface
     private interface ControlCall {
         HotReloadCtl.ControlResponse call() throws Exception;
@@ -438,7 +711,8 @@ public final class HotReloadMcpServer {
 
     private String executeControlTool(Object id, String toolName, int port, ControlCall call) {
         try {
-            return toolResponse(id, call.call());
+            HotReloadCtl.ControlResponse response = callWithWatchdog(call::call, DEFAULT_TOOL_TIMEOUT_MS);
+            return toolResponse(id, response);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return toolError(id, "请求被中断: " + describe(e));
@@ -446,6 +720,20 @@ public final class HotReloadMcpServer {
             return toolError(id, "调用 " + toolName + " 失败（控制接口 http://" + HotReloadCtl.HOST + ":"
                     + port + "，请确认应用已通过 -D" + HotReloadCtl.PORT_CONFIG_KEY + "=" + port
                     + " 启动）: " + describe(e));
+        }
+    }
+
+    /**
+     * watchdog 包装：在守护线程执行控制调用并有界等待；超时后中断底层任务并抛出 TimeoutException，
+     * 避免某个控制接口无响应时永久阻塞 stdio 处理线程。
+     */
+    private static <T> T callWithWatchdog(Callable<T> call, long timeoutMs) throws Exception {
+        java.util.concurrent.Future<T> future = WATCHDOG.submit(call);
+        try {
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            future.cancel(true);
+            throw e;
         }
     }
 

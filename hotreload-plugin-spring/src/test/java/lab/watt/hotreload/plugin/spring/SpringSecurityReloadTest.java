@@ -3,6 +3,7 @@ package lab.watt.hotreload.plugin.spring;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -770,6 +771,89 @@ class SpringSecurityReloadTest {
         } finally {
             ToggleChain.orderA = 1;
             ToggleChain.orderB = 2;
+        }
+    }
+
+    @Configuration
+    @EnableWebMvc
+    @EnableWebSecurity
+    static class StaticChainConfig {
+        static volatile boolean allow = false;
+
+        @Bean
+        static SecurityFilterChain staticChain(HttpSecurity http) throws Exception {
+            return http.authorizeHttpRequests(auth -> {
+                if (allow) {
+                    auth.anyRequest().permitAll();
+                } else {
+                    auth.anyRequest().denyAll();
+                }
+            }).build();
+        }
+    }
+
+    @Test
+    void rebuildsStaticFactoryMethodInProxiedConfig() throws Exception {
+        StaticChainConfig.allow = false;
+        try (var context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.register(StaticChainConfig.class, Controller.class);
+            context.refresh();
+            SpringContextRegistry.registerContext(context);
+            Filter filter = context.getBean("springSecurityFilterChain", Filter.class);
+            Object proxy = SpringSecurityReloadGuard.unwrap(filter);
+            if (!Boolean.getBoolean("hotreload.agent.loaded")) {
+                SpringSecurityFilterState.observe(proxy);
+            }
+            MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).addFilters(filter).build();
+            assertEquals(403, mvc.perform(get("/protected")).andReturn().getResponse().getStatus());
+
+            StaticChainConfig.allow = true;
+            SpringBeanRefresher.refreshForClasses(List.of(StaticChainConfig.class));
+            assertEquals(200, mvc.perform(get("/protected")).andReturn().getResponse().getStatus());
+        } finally {
+            StaticChainConfig.allow = false;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableWebMvc
+    @EnableWebSecurity
+    static class ValueChainConfig {
+        @Bean
+        SecurityFilterChain valueChain(HttpSecurity http, @Value("${hr.security.allow:false}") boolean allow)
+                throws Exception {
+            return http.authorizeHttpRequests(auth -> {
+                if (allow) {
+                    auth.anyRequest().permitAll();
+                } else {
+                    auth.anyRequest().denyAll();
+                }
+            }).build();
+        }
+    }
+
+    @Test
+    void resolvesValueAnnotatedFactoryParameterOnRebuild() throws Exception {
+        try (var context = new AnnotationConfigWebApplicationContext()) {
+            context.setServletContext(new MockServletContext());
+            context.getEnvironment().getPropertySources().addFirst(
+                    new org.springframework.core.env.MapPropertySource("hr-test", java.util.Map.of("hr.security.allow", "false")));
+            context.register(ValueChainConfig.class, Controller.class);
+            context.refresh();
+            SpringContextRegistry.registerContext(context);
+            Filter filter = context.getBean("springSecurityFilterChain", Filter.class);
+            Object proxy = SpringSecurityReloadGuard.unwrap(filter);
+            if (!Boolean.getBoolean("hotreload.agent.loaded")) {
+                SpringSecurityFilterState.observe(proxy);
+            }
+            MockMvc mvc = MockMvcBuilders.webAppContextSetup(context).addFilters(filter).build();
+            assertEquals(403, mvc.perform(get("/protected")).andReturn().getResponse().getStatus());
+
+            context.getEnvironment().getPropertySources().addFirst(
+                    new org.springframework.core.env.MapPropertySource("hr-test", java.util.Map.of("hr.security.allow", "true")));
+            SpringBeanRefresher.refreshForClasses(List.of(ValueChainConfig.class));
+            assertEquals(200, mvc.perform(get("/protected")).andReturn().getResponse().getStatus());
         }
     }
 }

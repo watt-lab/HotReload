@@ -39,10 +39,10 @@ import java.util.Set;
  */
 public final class EnumConstantRefresher {
 
-    private final List<Path> watchRoots;
+    private final List<Path> classRoots;
 
-    public EnumConstantRefresher(List<Path> watchRoots) {
-        this.watchRoots = List.copyOf(watchRoots);
+    public EnumConstantRefresher(List<Path> classRoots) {
+        this.classRoots = List.copyOf(classRoots);
     }
 
     /**
@@ -665,7 +665,7 @@ public final class EnumConstantRefresher {
 
     private byte[] readClassBytes(String className) {
         String relative = className.replace('.', '/') + ".class";
-        for (Path root : watchRoots) {
+        for (Path root : classRoots) {
             Path candidate = root.resolve(relative);
             if (Files.isRegularFile(candidate)) {
                 try {

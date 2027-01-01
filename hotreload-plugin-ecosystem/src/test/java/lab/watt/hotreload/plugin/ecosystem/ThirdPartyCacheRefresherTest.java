@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -215,6 +216,71 @@ class ThirdPartyCacheRefresherTest {
         assertNull(threadLocal.get(), "EasyExcel FIELD_THREAD_LOCAL should be removed");
     }
 
+    @Test
+    void clearsJackson3MapperAndTypeFactoryCaches() throws Exception {
+        InstanceTracker.clear();
+        Class<?> mapperClass = Class.forName("tools.jackson.databind.ObjectMapper");
+        Object mapper = mapperClass.getDeclaredConstructor().newInstance();
+        InstanceTracker.registerObjectMapper(mapper);
+
+        Sample sample = new Sample("jackson3", 7);
+        Object json = invokeWriteAsString(mapper, sample);
+        assertTrue(json.toString().contains("jackson3"));
+        // readValue 会填充 _rootDeserializers
+        invokeReadValue(mapper, json.toString(), Sample.class);
+
+        Object typeFactory = readField(mapper, "_typeFactory");
+        Object typeCache = readField(typeFactory, "_typeCache");
+        assertTrue(cacheSize(typeCache) > 0, "Jackson3 TypeFactory._typeCache should be populated");
+
+        Map<?, ?> rootDeserializers = (Map<?, ?>) readField(mapper, "_rootDeserializers");
+        assertFalse(rootDeserializers.isEmpty(), "Jackson3 ObjectMapper._rootDeserializers should be populated");
+
+        ThirdPartyCacheRefresher.refreshForClasses(List.of(Sample.class));
+
+        assertTrue(cacheSize(typeCache) == 0, "Jackson3 TypeFactory._typeCache should be cleared");
+        assertTrue(rootDeserializers.isEmpty(), "Jackson3 ObjectMapper._rootDeserializers should be cleared");
+
+        // 清理后仍可正常序列化/反序列化
+        Object roundTrip = invokeReadValue(mapper, json.toString(), Sample.class);
+        assertEquals("jackson3", readField(roundTrip, "name"));
+        assertEquals(7, readField(roundTrip, "count"));
+    }
+
+    @Test
+    void mapStructGuardIsSafeWhenPresent() throws Exception {
+        // MapStruct 在 classpath 时，刷新不应破坏 Mappers 加载（无运行时静态缓存，安全跳过）
+        Class<?> mappersClass = Class.forName("org.mapstruct.factory.Mappers");
+        assertNotNull(mappersClass);
+        assertDoesNotThrow(() -> ThirdPartyCacheRefresher.refreshForClasses(List.of(Sample.class)));
+    }
+
+    @Test
+    void jackson3AndSpring7CoexistRegression() throws Exception {
+        // Spring Boot 4 / Spring Framework 7 最小回归：Jackson 3（tools.jackson）与 Spring 7 上下文同在 classpath，
+        // 插件刷新路径对两者都安全执行，不抛异常。
+        Class<?> springContext = Class.forName("org.springframework.context.ConfigurableApplicationContext");
+        assertNotNull(springContext);
+        Class.forName("org.springframework.context.support.GenericApplicationContext");
+
+        InstanceTracker.clear();
+        Class<?> mapperClass = Class.forName("tools.jackson.databind.ObjectMapper");
+        Object mapper = mapperClass.getDeclaredConstructor().newInstance();
+        InstanceTracker.registerObjectMapper(mapper);
+
+        Sample sample = new Sample("coexist", 9);
+        Object json = invokeWriteAsString(mapper, sample);
+        invokeReadValue(mapper, json.toString(), Sample.class);
+
+        assertDoesNotThrow(() -> ThirdPartyCacheRefresher.refreshForClasses(List.of(Sample.class)));
+
+        Object typeFactory = readField(mapper, "_typeFactory");
+        assertTrue(cacheSize(readField(typeFactory, "_typeCache")) == 0,
+                "Jackson3 TypeFactory._typeCache should be cleared in coexistence run");
+        Sample roundTrip = (Sample) invokeReadValue(mapper, json.toString(), Sample.class);
+        assertEquals("coexist", roundTrip.getName());
+    }
+
     // ------------------------------------------------------------------
     // 反射辅助
     // ------------------------------------------------------------------
@@ -273,5 +339,15 @@ class ThirdPartyCacheRefresherTest {
         Constructor<?> constructor = keyClass.getDeclaredConstructor(Class.class, holderClass);
         constructor.setAccessible(true);
         return constructor.newInstance(clazz, null);
+    }
+
+    private static Object invokeWriteAsString(Object mapper, Object value) throws Exception {
+        Method method = mapper.getClass().getMethod("writeValueAsString", Object.class);
+        return method.invoke(mapper, value);
+    }
+
+    private static Object invokeReadValue(Object mapper, String json, Class<?> type) throws Exception {
+        Method method = mapper.getClass().getMethod("readValue", String.class, Class.class);
+        return method.invoke(mapper, json, type);
     }
 }

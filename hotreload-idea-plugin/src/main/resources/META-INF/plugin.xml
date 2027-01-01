@@ -24,6 +24,14 @@
         <p align="center"><a href="https://gitee.com/watt-lab/hotreload">Gitee</a> ｜ <a href="https://github.com/watt-lab/HotReload">GitHub</a></p>
     ]]></description>
     <change-notes><![CDATA[
+        <h3>0.4.3</h3>
+        <ul>
+            <li>核心引擎：结构安全门 v2（删除成员读者分析、枚举重排 / Record / 局部类漂移门）、InitFix v2 与两阶段 Schema-First（存量实例新增字段初始化修复）、偏移门（实验性，默认关闭）、Native JVMTI 全堆扫描（默认关闭，不可用时自动回退）、StallWatchdog 慢重载诊断与重载耗时统计、fat-jar `BOOT-INF/lib` 依赖变更自动检测并触发 Fast Restart（快照优先读取 Zip 元数据、纯依赖变化跳过 classes 解压）、Fast Restart 支持 `-m module/Main` 与 `@argfile`</li>
+            <li>JBR 与运行模式：启动预检扩展（JFR / Async Stack Traces / G1GC CodeCache 缓解建议）、双运行模式（结构热更 / 方法体极速）与 VM 参数模板更新；JBR 25 实测活动栈帧不阻塞结构重定义并同步清理提示</li>
+            <li>Spring / 生态：配置解析与 Web 端口热切增强、`server.tomcat.*` Connector 参数（threads / max-connections / accept-count / timeout / keep-alive）热应用与失败回滚、Spring Bean 保留与第三方缓存清理增强、Hibernate 实体结构 / 映射变更自动触发 Fast Restart（仅映射注解指纹、懒加载 EMF 基线兜底、flush 收尾后统一调度重启）、Security 过滤链工厂参数解析增强（@Value / Optional / 静态 @Bean / 覆盖方法 / 跨配置类静态链定位）</li>
+            <li>工具链：hotreload-ctl setup / install 与官方 Agent Skill（SKILL.md）安装、MCP server 与 CLI 工具增强</li>
+            <li>IDEA 插件：双运行模式设置（中文标签）、设置页与工具窗一键启用 JBR 增强模式（自动使用 IDEA 自带 JBR 运行，自动追加增强参数 / CodeCache 缓解参数 / JDK 24+ Unsafe 警告抑制参数，无需手选 SDK）、预检刷新按钮与中性未启动提示（普通 IDEA Run 的 idea_rt agent 不再误报 Async Stack Traces）、设置页提示精简与视口宽度跟踪（无横向滚动条）、控制端口 / token 配置、方法调用面板（方法发现 / JSON 参数 / 调用历史 / 结果复制）、Agent Skill / MCP 配置安装对话框、精简状态栏与工具窗提示、工具窗窄面板按钮自动换行与 JBR 待重启禁用态、按运行模式动态展示需重启清单、状态栏点击打开工具窗、菜单入口精简</li>
+        </ul>
         <h3>0.4.2</h3>
         <ul>
             <li>核心引擎：接口增删与首次修改父类（JBR 增强模式）；静态字段初始值提取、枚举常量刷新、存量实例新增字段初始化；匿名内部类漂移迁移、JDK 代理重生成、Lambda 对齐、危险结构安全门、SHA-256 摘要跳过未变类；OVERFLOW / 目录重建监听恢复、build marker 立即触发、逐类 outcomes 结果报告</li>
@@ -59,5 +67,15 @@
                 description="在所选资源目录（src/main/resources 或 src/test/resources）生成 hotreload.properties 配置模板">
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
         </action>
+        <action id="HotReload.OpenInvokeDialog"
+                class="lab.watt.hotreload.idea.action.OpenInvokeDialogAction"
+                text="HotReload 方法调用面板"
+                description="打开方法调用面板，选择类 / Spring Bean / 方法，填写 JSON 参数调用 /invoke">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="HotReload.GenerateConfigTemplate"/>
+        </action>
+        <action id="HotReload.InstallMcpConfig"
+                class="lab.watt.hotreload.idea.action.InstallMcpConfigAction"
+                text="HotReload 安装 Agent Skill / MCP 配置"
+                description="写入/合并官方 Agent Skill 与 MCP 配置到当前项目（幂等）"/>
     </actions>
 </idea-plugin>

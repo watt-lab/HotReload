@@ -1,9 +1,15 @@
 package lab.watt.hotreload.core.control;
 
+import lab.watt.hotreload.core.HotReloadConfig;
+import lab.watt.hotreload.core.ReloadCoordinator;
+import lab.watt.hotreload.core.StatusReporter;
+import lab.watt.hotreload.core.redefine.ClassRedefinitionEngine;
+import lab.watt.hotreload.core.plugin.PluginManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.instrument.Instrumentation;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -132,6 +138,53 @@ class AgentControlServerTest {
             assertEquals(List.of(), lastReload.get("failed"));
             assertEquals(List.of(), lastReload.get("hints"));
             assertEquals(List.of(), lastReload.get("outcomes"));
+        }
+    }
+
+    @Test
+    void statusExposesLastReloadTimingsAndStartupTimings() throws Exception {
+        Path statusFile = tempDir.resolve("status.properties");
+        Files.writeString(statusFile, String.join("\n",
+                "time=1700000000000",
+                "seq=11",
+                "status=reloaded",
+                "mode=enhanced",
+                "pid=1",
+                "redefined=a.B",
+                "resources=",
+                "failed=",
+                "hints=",
+                "outcomes=",
+                "timings.debounce=400",
+                "timings.collect=1",
+                "timings.engine=80",
+                "timings.safetyGate=10",
+                "timings.phaseA=30",
+                "timings.phaseB=5",
+                "timings.phaseC=20",
+                "timings.plugins=8",
+                "timings.total=123",
+                "timings.pluginCount=2",
+                "timings.pluginNames=livereload,spring",
+                "timings.pluginTimes=2,6",
+                "startupTimings=config=1,plugins=2,watch=3,control=4"), StandardCharsets.UTF_8);
+        try (AgentControlServer server = startServer(0, statusFile, () -> { })) {
+            Map<String, Object> json = object(parse(request(server.port(), "GET", "/status").body()));
+            Map<String, Object> lastReload = object(json.get("lastReload"));
+            Map<String, Object> timings = object(lastReload.get("timings"));
+            assertEquals(400L, ((Number) timings.get("debounce")).longValue());
+            assertEquals(80L, ((Number) timings.get("engine")).longValue());
+            assertEquals(10L, ((Number) timings.get("safetyGate")).longValue());
+            assertEquals(30L, ((Number) timings.get("phaseA")).longValue());
+            assertEquals(5L, ((Number) timings.get("phaseB")).longValue());
+            assertEquals(20L, ((Number) timings.get("phaseC")).longValue());
+            assertEquals(8L, ((Number) timings.get("pluginRefresh")).longValue());
+            assertEquals(123L, ((Number) timings.get("total")).longValue());
+            assertEquals(List.of(
+                    Map.of("name", "livereload", "ms", 2L),
+                    Map.of("name", "spring", "ms", 6L)),
+                    timings.get("plugins"));
+            assertEquals("config=1,plugins=2,watch=3,control=4", json.get("startupTimings"));
         }
     }
 
@@ -298,6 +351,92 @@ class AgentControlServerTest {
         assertEquals(200, request(port, "GET", "/status").statusCode());
         server.close();
         assertThrows(IOException.class, () -> request(port, "GET", "/status"));
+    }
+
+    @Test
+    void postAwaitReturnsCompletedFalseWhenNoFlushYet() throws Exception {
+        Path root = Files.createDirectories(tempDir.resolve("classes"));
+        Path statusFile = tempDir.resolve("status.properties");
+        System.setProperty("hotreload.watch", root.toString());
+        System.setProperty("hotreload.debounce", "100");
+        System.setProperty("hotreload.status-file", statusFile.toString());
+        System.setProperty("hotreload.reset-statics", "false");
+        HotReloadConfig config = HotReloadConfig.load();
+        StatusReporter.configure(statusFile, "standard");
+        ClassRedefinitionEngine engine = new ClassRedefinitionEngine(
+                stubInstrumentation(), List.of(root));
+        ReloadCoordinator coordinator = new ReloadCoordinator(config, engine, new PluginManager(null));
+        try (AgentControlServer server = new AgentControlServer(0, "1.2.3-test", "enhanced",
+                List.of(root), statusFile, () -> { }, null, coordinator)) {
+            server.start();
+            int port = server.port();
+            String body = "{\"generation\":0,\"timeoutMs\":2000}";
+            HttpResponse<String> response = requestPost(port, "/await", body);
+            assertEquals(200, response.statusCode());
+            assertJsonContentType(response);
+            Map<String, Object> json = object(parse(response.body()));
+            assertEquals(false, json.get("completed"));
+            assertEquals(0, ((Number) json.get("applied")).intValue());
+        } finally {
+            coordinator.close();
+            System.clearProperty("hotreload.watch");
+            System.clearProperty("hotreload.debounce");
+            System.clearProperty("hotreload.status-file");
+            System.clearProperty("hotreload.reset-statics");
+        }
+    }
+
+    @Test
+    void postAwaitWithoutCoordinatorReturns503() throws Exception {
+        try (AgentControlServer server = startServer(0, null, () -> { })) {
+            HttpResponse<String> response = requestPost(server.port(), "/await", "{\"generation\":0}");
+            assertEquals(503, response.statusCode());
+            Map<String, Object> json = object(parse(response.body()));
+            assertTrue(String.valueOf(json.get("error")).contains("coordinator"));
+        }
+    }
+
+    @Test
+    void getAwaitReturns405() throws Exception {
+        try (AgentControlServer server = startServer(0, null, () -> { })) {
+            HttpResponse<String> response = request(server.port(), "GET", "/await");
+            assertEquals(405, response.statusCode());
+            assertEquals("POST", response.headers().firstValue("Allow").orElse(""));
+        }
+    }
+
+    private static Instrumentation stubInstrumentation() {
+        return (Instrumentation) java.lang.reflect.Proxy.newProxyInstance(
+                Instrumentation.class.getClassLoader(),
+                new Class<?>[]{Instrumentation.class}, (proxy, method, args) -> {
+                    Class<?> returnType = method.getReturnType();
+                    if (returnType == boolean.class) {
+                        return false;
+                    }
+                    if (returnType == int.class) {
+                        return 0;
+                    }
+                    if (returnType == long.class) {
+                        return 0L;
+                    }
+                    if (returnType == void.class) {
+                        return null;
+                    }
+                    if (returnType.isArray()) {
+                        return java.lang.reflect.Array.newInstance(returnType.getComponentType(), 0);
+                    }
+                    return null;
+                });
+    }
+
+    private static HttpResponse<String> requestPost(int port, String path, String body) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(
+                URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(5))
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+        return CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
     private static void assertJsonContentType(HttpResponse<String> response) {

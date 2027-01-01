@@ -4,26 +4,26 @@ import lab.watt.hotreload.core.HotReloadLog;
 import org.springframework.beans.factory.config.BeanDefinition;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.MutablePropertySources;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.Reader;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Properties;
+import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -43,8 +43,9 @@ final class SpringConfigRefresher {
     private static final String CONFIG_PROPERTIES_ANNOTATION =
             "org.springframework.boot.context.properties.ConfigurationProperties";
 
-    /** 文件名 -> 上一次加载的键集合，用于计算被删除的键。 */
-    private static final Map<String, Set<String>> PREVIOUS_KEYS = new ConcurrentHashMap<>();
+    /** 上下文 -> 文件名 -> 上一次生效的扁平配置值（WeakHashMap 避免上下文关闭后泄漏）。 */
+    private static final Map<ConfigurableApplicationContext, Map<String, Map<String, String>>> PREVIOUS_VALUES =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private SpringConfigRefresher() {
     }
@@ -60,49 +61,110 @@ final class SpringConfigRefresher {
             if (!(lowerName.endsWith(".properties") || lowerName.endsWith(".yml") || lowerName.endsWith(".yaml"))) {
                 continue;
             }
-            Map<String, String> values = !Files.exists(path) && PREVIOUS_KEYS.containsKey(fileName)
-                    ? Map.of() : loadValues(path, lowerName);
-            if (values == null) {
+            List<Map<String, String>> documents;
+            if (!Files.exists(path)) {
+                // 文件被删除：按空配置处理，仅对之前跟踪过该文件键的上下文触发删除键回退
+                documents = List.of();
+            } else if (!Files.isRegularFile(path)) {
                 continue;
+            } else {
+                try {
+                    documents = SpringConfigFileParser.loadDocuments(path, lowerName);
+                } catch (Throwable t) {
+                    Throwable root = SpringConfigFileParser.unwrap(t);
+                    HotReloadLog.warn("[spring] cannot parse config file " + path + ": "
+                            + SpringConfigFileParser.formatFailure(t), root);
+                    continue;
+                }
+                if (documents == null) {
+                    continue;
+                }
             }
-            applyToContexts(fileName, values);
+            applyToContexts(fileName, documents);
         }
     }
 
-    private static void applyToContexts(String fileName, Map<String, String> rawValues) {
-        Map<String, String> values = SpringCloudGatewayRefresher.withLegacyPrefixMirrored(rawValues);
+    private static void applyToContexts(String fileName, List<Map<String, String>> documents) {
         String sourceName = "hotreload:" + fileName;
-        Set<String> changedKeys = new LinkedHashSet<>(values.keySet());
-        // 计算被删除的键（上一次有、这一次没有）
-        Set<String> previous = PREVIOUS_KEYS.put(fileName, new LinkedHashSet<>(values.keySet()));
-        Set<String> deletedKeys = new LinkedHashSet<>();
-        if (previous != null) {
-            for (String key : previous) {
-                if (!values.containsKey(key)) {
-                    deletedKeys.add(key);
-                }
-            }
-        }
-        Set<String> allTrackedKeys = new LinkedHashSet<>(changedKeys);
-        allTrackedKeys.addAll(deletedKeys);
-        if (allTrackedKeys.isEmpty()) {
-            return;
-        }
         for (ConfigurableApplicationContext context : SpringContextRegistry.activeContexts()) {
             try {
-                MutablePropertySources sources = context.getEnvironment().getPropertySources();
+                ConfigurableEnvironment environment = context.getEnvironment();
+                Map<String, String> effective = SpringConfigFileParser.effectiveValues(documents,
+                        environment.getActiveProfiles(), environment.getDefaultProfiles());
+                Map<String, String> values = SpringCloudGatewayRefresher.withLegacyPrefixMirrored(effective);
+                Map<String, String> resolvedValues = new LinkedHashMap<>();
+                for (Map.Entry<String, String> entry : values.entrySet()) {
+                    resolvedValues.put(entry.getKey(), resolveValue(environment, entry.getValue()));
+                }
+                Map<String, Map<String, String>> contextPrevious =
+                        PREVIOUS_VALUES.computeIfAbsent(context, k -> new ConcurrentHashMap<>());
+                Map<String, String> previous = contextPrevious.get(fileName);
+                if (previous == null && values.isEmpty()) {
+                    continue;
+                }
+                // 计算真正发生变化的键（首次以当前 Environment 值作基线，之后以上次生效值为基线；
+                // 比较解析后的值，避免 ${ENV:default} 占位符原文与 Environment 解析值误判为变更）
+                Set<String> changedKeys = new LinkedHashSet<>();
+                for (Map.Entry<String, String> entry : resolvedValues.entrySet()) {
+                    String oldValue = previous != null ? previous.get(entry.getKey())
+                            : environment.getProperty(entry.getKey());
+                    if (!Objects.equals(oldValue, entry.getValue())) {
+                        changedKeys.add(entry.getKey());
+                    }
+                }
+                Set<String> deletedKeys = new LinkedHashSet<>();
+                if (previous != null) {
+                    for (String key : previous.keySet()) {
+                        if (!values.containsKey(key)) {
+                            deletedKeys.add(key);
+                        }
+                    }
+                }
+                contextPrevious.put(fileName, new LinkedHashMap<>(resolvedValues));
+                Set<String> allTrackedKeys = new LinkedHashSet<>(changedKeys);
+                allTrackedKeys.addAll(deletedKeys);
+                if (allTrackedKeys.isEmpty()) {
+                    continue;
+                }
+                MutablePropertySources sources = environment.getPropertySources();
                 if (sources.contains(sourceName)) {
                     sources.remove(sourceName);
                 }
                 sources.addFirst(new MapPropertySource(sourceName, new LinkedHashMap<>(values)));
-
+                try {
+                    SpringWebServerRefresher.applyServerConfig(context, values, changedKeys, deletedKeys);
+                } catch (Throwable t) {
+                    Throwable root = SpringConfigFileParser.unwrap(t);
+                    HotReloadLog.warn("[spring] server config hot-apply skipped for " + fileName + ": "
+                            + SpringConfigFileParser.formatFailure(t), root);
+                }
                 Set<String> affected = refreshContextForKeys(context, allTrackedKeys);
+                int changedCount = 0;
+                int deletedCount = 0;
+                for (String key : allTrackedKeys) {
+                    if (deletedKeys.contains(key)) {
+                        deletedCount++;
+                    } else {
+                        changedCount++;
+                    }
+                }
                 HotReloadLog.info("[spring] config refreshed from " + fileName
-                        + " (" + changedKeys.size() + " key(s) changed, " + deletedKeys.size() + " key(s) deleted"
+                        + " (" + changedCount + " key(s) changed, " + deletedCount + " key(s) deleted"
                         + ", " + affected.size() + " bean(s) bound)");
             } catch (Throwable t) {
                 HotReloadLog.warn("[spring] config refresh failed for " + fileName + ": " + t, t);
             }
+        }
+    }
+
+    private static String resolveValue(ConfigurableEnvironment environment, String value) {
+        if (value == null || !value.contains("${")) {
+            return value;
+        }
+        try {
+            return environment.resolvePlaceholders(value);
+        } catch (Throwable ignored) {
+            return value;
         }
     }
 
@@ -283,66 +345,4 @@ final class SpringConfigRefresher {
         }
     }
 
-    private static Map<String, String> loadValues(Path path, String lowerName) {
-        try {
-            if (!Files.isRegularFile(path)) {
-                return null;
-            }
-            if (lowerName.endsWith(".properties")) {
-                Properties properties = new Properties();
-                try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-                    properties.load(reader);
-                }
-                Map<String, String> values = new LinkedHashMap<>();
-                for (String name : properties.stringPropertyNames()) {
-                    values.put(name, properties.getProperty(name));
-                }
-                return values;
-            }
-            try (InputStream in = Files.newInputStream(path);
-                 Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-                Object loaded = loadYaml(reader);
-                Map<String, String> values = new LinkedHashMap<>();
-                flatten("", loaded, values);
-                return values;
-            }
-        } catch (Throwable t) {
-            HotReloadLog.warn("[spring] cannot parse config file " + path + ": " + t);
-            return null;
-        }
-    }
-
-    private static Object loadYaml(Reader reader) throws Exception {
-        Class<?> yamlClass = Class.forName("org.yaml.snakeyaml.Yaml");
-        Object yaml = yamlClass.getConstructor().newInstance();
-        for (Method method : yamlClass.getMethods()) {
-            if ("load".equals(method.getName())
-                    && method.getParameterCount() == 1
-                    && method.getParameterTypes()[0].isAssignableFrom(Reader.class)) {
-                return method.invoke(yaml, reader);
-            }
-        }
-        throw new IllegalStateException("snakeyaml Yaml.load(Reader) not found");
-    }
-
-    private static void flatten(String prefix, Object value, Map<String, String> out) {
-        if (value == null) {
-            return;
-        }
-        if (value instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                String key = entry.getKey() == null ? "" : String.valueOf(entry.getKey());
-                String next = prefix.isEmpty() ? key : prefix + "." + key;
-                flatten(next, entry.getValue(), out);
-            }
-        } else if (value instanceof Collection<?> collection) {
-            int index = 0;
-            for (Object item : collection) {
-                flatten(prefix + "[" + index + "]", item, out);
-                index++;
-            }
-        } else {
-            out.put(prefix, String.valueOf(value));
-        }
-    }
 }

@@ -259,6 +259,61 @@ class AgentControlServerInvokeTest {
         return CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
+    @Test
+    void listMethodsReturnsSignaturesForClassAndBean() throws Exception {
+        Path classes = compileStub();
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{classes.toUri().toURL()},
+                AgentControlServerInvokeTest.class.getClassLoader())) {
+            ClassLoader previous = Thread.currentThread().getContextClassLoader();
+            Thread.currentThread().setContextClassLoader(loader);
+            try (AgentControlServer server = startServer()) {
+                int port = server.port();
+
+                // 按类名枚举方法
+                HttpResponse<String> classResp = sendRaw(port, "GET",
+                        "/list-methods?className=lab.watt.hotreload.stub.Greeter", null);
+                assertEquals(200, classResp.statusCode());
+                Map<String, Object> classJson = object(parse(classResp.body()));
+                assertEquals(true, classJson.get("ok"));
+                assertEquals("lab.watt.hotreload.stub.Greeter", classJson.get("className"));
+                List<Map<String, Object>> classMethods = (List<Map<String, Object>>) classJson.get("methods");
+                assertTrue(classMethods.size() >= 4, "至少应包含 4 个方法");
+                assertTrue(classMethods.stream().anyMatch(m -> "hi".equals(m.get("name"))),
+                        "应包含 hi 方法");
+                assertTrue(classMethods.stream().anyMatch(m -> "describe".equals(m.get("name"))),
+                        "应包含 describe 方法");
+
+                // 按 bean 名枚举方法
+                HttpResponse<String> beanResp = sendRaw(port, "GET",
+                        "/list-methods?bean=greeterBean", null);
+                assertEquals(200, beanResp.statusCode());
+                Map<String, Object> beanJson = object(parse(beanResp.body()));
+                assertEquals(true, beanJson.get("ok"));
+                assertEquals("lab.watt.hotreload.stub.Greeter", beanJson.get("className"));
+                List<Map<String, Object>> beanMethods = (List<Map<String, Object>>) beanJson.get("methods");
+                assertTrue(beanMethods.stream().anyMatch(m -> "hi".equals(m.get("name"))),
+                        "bean 模式应包含 hi 方法");
+
+                // 缺少参数返回 400
+                HttpResponse<String> missing = sendRaw(port, "GET", "/list-methods", null);
+                assertEquals(400, missing.statusCode());
+
+                // 不存在的类返回 404
+                HttpResponse<String> notFound = sendRaw(port, "GET",
+                        "/list-methods?className=com.example.NoSuchClass", null);
+                assertEquals(404, notFound.statusCode());
+
+                // GET 方法校验：POST 返回 405
+                HttpResponse<String> postMethod = sendRaw(port, "POST",
+                        "/list-methods?className=lab.watt.hotreload.stub.Greeter", null);
+                assertEquals(405, postMethod.statusCode());
+                assertEquals("GET", postMethod.headers().firstValue("Allow").orElse(""));
+            } finally {
+                Thread.currentThread().setContextClassLoader(previous);
+            }
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> object(Object value) {
         assertTrue(value instanceof Map, "应为 JSON 对象: " + value);

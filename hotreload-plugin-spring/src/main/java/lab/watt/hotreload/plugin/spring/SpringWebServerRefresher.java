@@ -22,10 +22,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Properties;
+import java.util.Set;
 
 /**
  * Spring Boot Web 端口热切换器：配置文件（properties / yml / yaml）中的 {@code server.port}
@@ -87,16 +88,27 @@ final class SpringWebServerRefresher {
         if (paths == null || paths.isEmpty()) {
             return;
         }
-        List<PortConfig> configs = new ArrayList<>();
+        List<ParsedConfig> configs = new ArrayList<>();
         for (Path path : paths) {
             try {
-                PortConfig config = parsePortConfig(path);
-                if (config != null) {
-                    configs.add(config);
+                if (path == null) {
+                    continue;
+                }
+                Path fileNamePath = path.getFileName();
+                String fileName = fileNamePath == null ? "" : fileNamePath.toString();
+                String lowerName = fileName.toLowerCase(Locale.ROOT);
+                if (!(lowerName.endsWith(".properties") || lowerName.endsWith(".yml")
+                        || lowerName.endsWith(".yaml")) || !Files.isRegularFile(path)) {
+                    continue;
+                }
+                List<Map<String, String>> documents = SpringConfigFileParser.loadDocuments(path, lowerName);
+                if (documents != null) {
+                    configs.add(new ParsedConfig(fileName, documents));
                 }
             } catch (Throwable t) {
-                Throwable cause = unwrap(t);
-                HotReloadLog.warn("[spring] cannot parse server.port from " + path + ": " + cause, cause);
+                Throwable cause = SpringConfigFileParser.unwrap(t);
+                HotReloadLog.warn("[spring] cannot parse config file " + path + ": "
+                        + SpringConfigFileParser.formatFailure(t), cause);
             }
         }
         if (configs.isEmpty()) {
@@ -107,14 +119,20 @@ final class SpringWebServerRefresher {
             HotReloadLog.debug("[spring] no active Spring context, web server port refresh skipped");
             return;
         }
-        for (PortConfig config : configs) {
+        for (ParsedConfig parsed : configs) {
             for (ConfigurableApplicationContext context : contexts) {
                 try {
-                    refreshContext(context, config);
+                    ConfigurableEnvironment environment = context.getEnvironment();
+                    Map<String, String> values = SpringConfigFileParser.effectiveValues(parsed.documents,
+                            environment.getActiveProfiles(), environment.getDefaultProfiles());
+                    PortConfig config = buildPortConfig(parsed.fileName, values);
+                    if (config != null) {
+                        refreshContext(context, config);
+                    }
                 } catch (Throwable t) {
-                    Throwable cause = unwrap(t);
+                    Throwable cause = SpringConfigFileParser.unwrap(t);
                     HotReloadLog.warn("[spring] web server port refresh failed for context "
-                            + safeName(context) + ": " + cause, cause);
+                            + safeName(context) + ": " + SpringConfigFileParser.formatFailure(t), cause);
                 }
             }
         }
@@ -140,10 +158,22 @@ final class SpringWebServerRefresher {
         if (!Files.isRegularFile(path)) {
             return null;
         }
-        Map<String, String> values = loadValues(path, lowerName);
-        if (values == null) {
+        try {
+            List<Map<String, String>> documents = SpringConfigFileParser.loadDocuments(path, lowerName);
+            if (documents == null) {
+                return null;
+            }
+            Map<String, String> values = SpringConfigFileParser.effectiveValues(documents, null, null);
+            return buildPortConfig(fileName, values);
+        } catch (Throwable t) {
+            Throwable cause = SpringConfigFileParser.unwrap(t);
+            HotReloadLog.warn("[spring] cannot parse config file " + path + ": "
+                    + SpringConfigFileParser.formatFailure(t), cause);
             return null;
         }
+    }
+
+    private static PortConfig buildPortConfig(String fileName, Map<String, String> values) {
         String rawPort = values.get(SERVER_PORT_KEY);
         if (rawPort == null || rawPort.isBlank()) {
             return null;
@@ -177,64 +207,344 @@ final class SpringWebServerRefresher {
         return new PortConfig(fileName, port, address);
     }
 
-    private static Map<String, String> loadValues(Path path, String lowerName) {
-        try {
-            if (lowerName.endsWith(".properties")) {
-                Properties properties = new Properties();
-                try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
-                    properties.load(reader);
-                }
-                Map<String, String> values = new LinkedHashMap<>();
-                for (String name : properties.stringPropertyNames()) {
-                    values.put(name, properties.getProperty(name));
-                }
-                return values;
-            }
-            try (InputStream in = Files.newInputStream(path);
-                 Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
-                Object loaded = loadYaml(reader);
-                Map<String, String> values = new LinkedHashMap<>();
-                flatten("", loaded, values);
-                return values;
-            }
-        } catch (Throwable t) {
-            HotReloadLog.warn("[spring] cannot parse config file " + path + ": " + t);
-            return null;
-        }
-    }
+    // ------------------------------------------------------------------
+    // server.compression 热应用 / 其它 server.* 启动期配置提示
+    // ------------------------------------------------------------------
 
-    private static Object loadYaml(Reader reader) throws Exception {
-        Class<?> yamlClass = Class.forName("org.yaml.snakeyaml.Yaml");
-        Object yaml = yamlClass.getConstructor().newInstance();
-        for (Method method : yamlClass.getMethods()) {
-            if ("load".equals(method.getName())
-                    && method.getParameterCount() == 1
-                    && method.getParameterTypes()[0].isAssignableFrom(Reader.class)) {
-                return method.invoke(yaml, reader);
-            }
-        }
-        throw new IllegalStateException("snakeyaml Yaml.load(Reader) not found");
-    }
+    private static final String SERVER_COMPRESSION_PREFIX = "server.compression";
+    private static final String COMPRESSION_ENABLED_KEY = "server.compression.enabled";
+    private static final String COMPRESSION_MIN_SIZE_KEY = "server.compression.min-response-size";
+    private static final String COMPRESSION_MIME_TYPES_KEY = "server.compression.mime-types";
+    private static final String COMPRESSION_EXCLUDED_AGENTS_KEY = "server.compression.excluded-user-agents";
+    private static final String BOOT_DEFAULT_COMPRESSION_MIME_TYPES =
+            "text/html,text/xml,text/plain,text/css,text/javascript,application/javascript,application/json,application/xml";
 
-    private static void flatten(String prefix, Object value, Map<String, String> out) {
-        if (value == null) {
+    /**
+     * 处理本次配置变更中的 {@code server.*} 键：
+     * <ul>
+     *     <li>{@code server.compression.*}：直接更新运行中 Tomcat Connector 的
+     *     {@code AbstractHttp11Protocol} 压缩参数（与 Spring Boot 4 的
+     *     {@code CompressionConnectorCustomizer} 一致），失败时提示需重启；</li>
+     *     <li>其余 {@code server.*}（{@code server.tomcat.*} 线程池/连接器级参数、
+     *     {@code server.servlet.context-path} 等启动期配置）：明确告警需重启，不静默失败。</li>
+     * </ul>
+     */
+    static void applyServerConfig(ConfigurableApplicationContext context, Map<String, String> values,
+                                  Set<String> changedKeys, Set<String> deletedKeys) {
+        if (context == null) {
             return;
         }
-        if (value instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                String key = entry.getKey() == null ? "" : String.valueOf(entry.getKey());
-                String next = prefix.isEmpty() ? key : prefix + "." + key;
-                flatten(next, entry.getValue(), out);
-            }
-        } else if (value instanceof Collection<?> collection) {
-            int index = 0;
-            for (Object item : collection) {
-                flatten(prefix + "[" + index + "]", item, out);
-                index++;
-            }
-        } else {
-            out.put(prefix, String.valueOf(value));
+        Set<String> tracked = new LinkedHashSet<>();
+        if (changedKeys != null) {
+            tracked.addAll(changedKeys);
         }
+        if (deletedKeys != null) {
+            tracked.addAll(deletedKeys);
+        }
+        if (tracked.isEmpty()) {
+            return;
+        }
+        boolean compressionChanged = false;
+        Set<String> tomcatChanged = new LinkedHashSet<>();
+        Set<String> startupOnly = new LinkedHashSet<>();
+        for (String key : tracked) {
+            if (key == null || !key.startsWith("server.")) {
+                continue;
+            }
+            if (SERVER_PORT_KEY.equals(key) || SERVER_ADDRESS_KEY.equals(key)) {
+                continue; // 由端口热切换流程处理
+            }
+            if (key.equals(SERVER_COMPRESSION_PREFIX) || key.startsWith(SERVER_COMPRESSION_PREFIX + ".")) {
+                compressionChanged = true;
+                continue;
+            }
+            if (key.startsWith(SERVER_TOMCAT_PREFIX)) {
+                boolean liveValueChange = changedKeys != null && changedKeys.contains(key)
+                        && TOMCAT_PARAMS.containsKey(key);
+                if (liveValueChange) {
+                    tomcatChanged.add(key);
+                } else {
+                    startupOnly.add(key);
+                }
+                continue;
+            }
+            startupOnly.add(key);
+        }
+        if (compressionChanged) {
+            applyCompression(context, values == null ? Map.of() : values);
+        }
+        if (!tomcatChanged.isEmpty()) {
+            applyTomcatConfig(context, values == null ? Map.of() : values, tomcatChanged);
+        }
+        if (!startupOnly.isEmpty()) {
+            HotReloadLog.warn("[spring] server.* configuration changed but is startup-only in Spring Boot "
+                    + "and cannot be hot-applied, restart required: " + startupOnly);
+        }
+    }
+
+    private static final String SERVER_TOMCAT_PREFIX = "server.tomcat";
+    private static final String TOMCAT_THREADS_MAX_KEY = "server.tomcat.threads.max";
+    private static final String TOMCAT_THREADS_MIN_SPARE_KEY = "server.tomcat.threads.min-spare";
+    private static final String TOMCAT_MAX_CONNECTIONS_KEY = "server.tomcat.max-connections";
+    private static final String TOMCAT_ACCEPT_COUNT_KEY = "server.tomcat.accept-count";
+    private static final String TOMCAT_CONNECTION_TIMEOUT_KEY = "server.tomcat.connection-timeout";
+    private static final String TOMCAT_KEEP_ALIVE_TIMEOUT_KEY = "server.tomcat.keep-alive-timeout";
+    private static final String TOMCAT_MAX_KEEP_ALIVE_REQUESTS_KEY = "server.tomcat.max-keep-alive-requests";
+
+    private record TomcatParam(String setter, String getter, int min, int max, boolean duration) { }
+
+    private static final Map<String, TomcatParam> TOMCAT_PARAMS = Map.of(
+            TOMCAT_THREADS_MAX_KEY, new TomcatParam("setMaxThreads", "getMaxThreads", 1, Integer.MAX_VALUE, false),
+            TOMCAT_THREADS_MIN_SPARE_KEY, new TomcatParam("setMinSpareThreads", "getMinSpareThreads", 1, Integer.MAX_VALUE, false),
+            TOMCAT_MAX_CONNECTIONS_KEY, new TomcatParam("setMaxConnections", "getMaxConnections", -1, Integer.MAX_VALUE, false),
+            TOMCAT_ACCEPT_COUNT_KEY, new TomcatParam("setAcceptCount", "getAcceptCount", 1, Integer.MAX_VALUE, false),
+            TOMCAT_CONNECTION_TIMEOUT_KEY, new TomcatParam("setConnectionTimeout", "getConnectionTimeout", 0, Integer.MAX_VALUE, true),
+            TOMCAT_KEEP_ALIVE_TIMEOUT_KEY, new TomcatParam("setKeepAliveTimeout", "getKeepAliveTimeout", -1, Integer.MAX_VALUE, true),
+            TOMCAT_MAX_KEEP_ALIVE_REQUESTS_KEY, new TomcatParam("setMaxKeepAliveRequests", "getMaxKeepAliveRequests", 1, Integer.MAX_VALUE, false)
+    );
+
+    /**
+     * 热应用 Tomcat Connector / ProtocolHandler 级参数（线程池、连接数、accept 队列、超时、
+     * keep-alive），逐一校验并在失败时回滚已应用的参数。
+     */
+    private static void applyTomcatConfig(ConfigurableApplicationContext context, Map<String, String> values,
+                                          Set<String> keys) {
+        Object webServer = readWebServer(context);
+        if (webServer == null) {
+            warnTomcatRestart(context, keys, "context is not a Spring Boot web context (no webServer)");
+            return;
+        }
+        Object tomcat;
+        try {
+            tomcat = invokeNoArg(webServer, "getTomcat");
+        } catch (Throwable t) {
+            warnTomcatRestart(context, keys, "web server is not Tomcat: " + SpringConfigFileParser.unwrap(t));
+            return;
+        }
+        if (tomcat == null) {
+            warnTomcatRestart(context, keys, "web server returned null Tomcat");
+            return;
+        }
+        Object connector = findConnector(tomcat);
+        if (connector == null) {
+            warnTomcatRestart(context, keys, "Tomcat Connector unavailable");
+            return;
+        }
+        Object protocol;
+        try {
+            protocol = invokeNoArg(connector, "getProtocolHandler");
+            if (protocol == null) {
+                throw new IllegalStateException("Tomcat Connector protocol handler is null");
+            }
+        } catch (Throwable t) {
+            warnTomcatRestart(context, keys, "cannot access Tomcat protocol handler: "
+                    + SpringConfigFileParser.unwrap(t));
+            return;
+        }
+        Map<String, Integer> newValues = new LinkedHashMap<>();
+        try {
+            for (String key : keys) {
+                TomcatParam param = TOMCAT_PARAMS.get(key);
+                String raw = values.get(key);
+                if (param == null || raw == null || raw.isBlank()) {
+                    continue;
+                }
+                long parsed;
+                if (param.duration()) {
+                    parsed = parseDurationMillis(raw, Long.MIN_VALUE);
+                } else {
+                    parsed = Long.parseLong(raw.trim());
+                }
+                if (parsed < param.min() || parsed > param.max()) {
+                    throw new IllegalArgumentException(key + " out of range: " + raw);
+                }
+                newValues.put(key, (int) parsed);
+            }
+            Integer effectiveMax = newValues.get(TOMCAT_THREADS_MAX_KEY);
+            if (effectiveMax == null) {
+                effectiveMax = currentInt(protocol, TOMCAT_PARAMS.get(TOMCAT_THREADS_MAX_KEY).getter());
+            }
+            Integer newMinSpare = newValues.get(TOMCAT_THREADS_MIN_SPARE_KEY);
+            if (newMinSpare != null && effectiveMax != null && newMinSpare > effectiveMax) {
+                throw new IllegalArgumentException("server.tomcat.threads.min-spare (" + newMinSpare
+                        + ") cannot exceed threads.max (" + effectiveMax + ")");
+            }
+        } catch (Throwable t) {
+            warnTomcatRestart(context, keys, "invalid value: " + SpringConfigFileParser.unwrap(t));
+            return;
+        }
+        if (newValues.isEmpty()) {
+            return;
+        }
+        Map<String, Integer> oldValues = new LinkedHashMap<>();
+        List<String> applied = new ArrayList<>();
+        try {
+            for (Map.Entry<String, Integer> entry : newValues.entrySet()) {
+                TomcatParam param = TOMCAT_PARAMS.get(entry.getKey());
+                Integer old = currentInt(protocol, param.getter());
+                if (old != null) {
+                    oldValues.put(entry.getKey(), old);
+                }
+                invokeWithInt(protocol, param.setter(), entry.getValue());
+                applied.add(entry.getKey());
+            }
+            HotReloadLog.info("[spring] server.tomcat.* hot-applied to Tomcat protocol handler: " + newValues);
+        } catch (Throwable t) {
+            for (int i = applied.size() - 1; i >= 0; i--) {
+                String key = applied.get(i);
+                Integer old = oldValues.get(key);
+                if (old == null) {
+                    continue;
+                }
+                try {
+                    invokeWithInt(protocol, TOMCAT_PARAMS.get(key).setter(), old);
+                } catch (Throwable rollbackFailure) {
+                    HotReloadLog.warn("[spring] failed to rollback " + key + " to " + old + ": "
+                            + SpringConfigFileParser.unwrap(rollbackFailure));
+                }
+            }
+            warnTomcatRestart(context, keys, "apply failed: " + SpringConfigFileParser.unwrap(t));
+        }
+    }
+
+    private static Integer currentInt(Object target, String getter) {
+        try {
+            Object value = invokeNoArg(target, getter);
+            if (value instanceof Number number) {
+                return number.intValue();
+            }
+        } catch (Throwable ignored) {
+            // getter unavailable
+        }
+        return null;
+    }
+
+    private static void warnTomcatRestart(ConfigurableApplicationContext context, Set<String> keys, String reason) {
+        HotReloadLog.warn("[spring] server.tomcat.* configuration changed but cannot be hot-applied ("
+                + reason + "), restart required: " + keys + "; context=" + safeName(context));
+    }
+
+    private static long parseDurationMillis(String raw, long defaultValue) {
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String text = raw.trim().toLowerCase(Locale.ROOT);
+        try {
+            if (text.endsWith("ms")) {
+                return Long.parseLong(text.substring(0, text.length() - 2).trim());
+            }
+            if (text.endsWith("s")) {
+                return Math.multiplyExact(Long.parseLong(text.substring(0, text.length() - 1).trim()), 1000L);
+            }
+            if (text.endsWith("m")) {
+                return Math.multiplyExact(Long.parseLong(text.substring(0, text.length() - 1).trim()), 60_000L);
+            }
+            if (text.endsWith("h")) {
+                return Math.multiplyExact(Long.parseLong(text.substring(0, text.length() - 1).trim()), 3_600_000L);
+            }
+            if (text.endsWith("d")) {
+                return Math.multiplyExact(Long.parseLong(text.substring(0, text.length() - 1).trim()), 86_400_000L);
+            }
+            return Long.parseLong(text);
+        } catch (ArithmeticException | NumberFormatException e) {
+            throw new IllegalArgumentException("invalid duration '" + raw + "'", e);
+        }
+    }
+
+    private static void applyCompression(ConfigurableApplicationContext context, Map<String, String> values) {
+        Object webServer = readWebServer(context);
+        if (webServer == null) {
+            warnCompressionRestart(context, "context is not a Spring Boot web context (no webServer)");
+            return;
+        }
+        Object tomcat;
+        try {
+            tomcat = invokeNoArg(webServer, "getTomcat");
+        } catch (Throwable t) {
+            warnCompressionRestart(context, "web server is not Tomcat: "
+                    + SpringConfigFileParser.unwrap(t));
+            return;
+        }
+        if (tomcat == null) {
+            warnCompressionRestart(context, "web server returned null Tomcat");
+            return;
+        }
+        Object connector = findConnector(tomcat);
+        if (connector == null) {
+            warnCompressionRestart(context, "Tomcat Connector unavailable");
+            return;
+        }
+        try {
+            Object protocol = invokeNoArg(connector, "getProtocolHandler");
+            if (protocol == null) {
+                throw new IllegalStateException("Tomcat Connector protocol handler is null");
+            }
+            boolean enabled = parseBoolean(values.get(COMPRESSION_ENABLED_KEY), false);
+            long minSizeBytes = SpringConfigFileParser.parseDataSizeBytes(
+                    values.get(COMPRESSION_MIN_SIZE_KEY), 2048L);
+            List<String> mimeTypes = listValues(values, COMPRESSION_MIME_TYPES_KEY);
+            String mimeTypeValue = mimeTypes.isEmpty()
+                    ? BOOT_DEFAULT_COMPRESSION_MIME_TYPES : String.join(",", mimeTypes);
+            List<String> excludedAgents = listValues(values, COMPRESSION_EXCLUDED_AGENTS_KEY);
+            invokeWithString(protocol, "setCompression", enabled ? "on" : "off");
+            invokeWithInt(protocol, "setCompressionMinSize",
+                    (int) Math.min(Integer.MAX_VALUE, Math.max(0L, minSizeBytes)));
+            invokeWithString(protocol, "setCompressibleMimeType", mimeTypeValue);
+            invokeWithString(protocol, "setNoCompressionUserAgents", String.join(",", excludedAgents));
+            HotReloadLog.info("[spring] server.compression hot-applied to Tomcat protocol handler (enabled="
+                    + enabled + ", min-response-size=" + minSizeBytes + "B, mime-types=" + mimeTypeValue + ")");
+        } catch (Throwable t) {
+            Throwable root = SpringConfigFileParser.unwrap(t);
+            HotReloadLog.warn("[spring] failed to hot-apply server.compression to Tomcat connector, "
+                    + "restart required: " + SpringConfigFileParser.formatFailure(t), root);
+        }
+    }
+
+    private static void warnCompressionRestart(ConfigurableApplicationContext context, String reason) {
+        HotReloadLog.warn("[spring] server.compression changed but cannot be hot-applied (" + reason
+                + "), restart required; context=" + safeName(context));
+    }
+
+    private static boolean parseBoolean(String raw, boolean defaultValue) {
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String text = raw.trim();
+        if ("true".equalsIgnoreCase(text) || "on".equalsIgnoreCase(text) || "yes".equalsIgnoreCase(text)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(text) || "off".equalsIgnoreCase(text) || "no".equalsIgnoreCase(text)) {
+            return false;
+        }
+        return defaultValue;
+    }
+
+    /** 读取 YAML 标量（逗号分隔）或列表形式（key[0]、key[1]…）的配置值。 */
+    private static List<String> listValues(Map<String, String> values, String key) {
+        List<String> items = new ArrayList<>();
+        if (values == null) {
+            return items;
+        }
+        String scalar = values.get(key);
+        if (scalar != null && !scalar.isBlank()) {
+            for (String part : scalar.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    items.add(trimmed);
+                }
+            }
+        }
+        for (int i = 0; ; i++) {
+            String indexed = values.get(key + "[" + i + "]");
+            if (indexed == null) {
+                break;
+            }
+            String trimmed = indexed.trim();
+            if (!trimmed.isEmpty()) {
+                items.add(trimmed);
+            }
+        }
+        return items;
     }
 
     // ------------------------------------------------------------------
@@ -652,6 +962,17 @@ final class SpringWebServerRefresher {
         return invoke(target, method, value);
     }
 
+    private static Object invokeWithString(Object target, String methodName, String value) throws Exception {
+        if (target == null) {
+            throw new IllegalArgumentException("cannot invoke " + methodName + "(String) on null target");
+        }
+        Method method = findMethod(target.getClass(), methodName, new Class<?>[]{String.class});
+        if (method == null) {
+            throw new NoSuchMethodException(target.getClass().getName() + "#" + methodName + "(String)");
+        }
+        return invoke(target, method, value);
+    }
+
     private static Object invoke(Object target, Method method, Object... args) throws Exception {
         try {
             method.setAccessible(true);
@@ -887,6 +1208,17 @@ final class SpringWebServerRefresher {
             }
         }
         return null;
+    }
+
+    /** 解析后的配置文件：文件名 + YAML 多文档扁平结果（按文档顺序）。 */
+    private static final class ParsedConfig {
+        final String fileName;
+        final List<Map<String, String>> documents;
+
+        ParsedConfig(String fileName, List<Map<String, String>> documents) {
+            this.fileName = fileName;
+            this.documents = documents;
+        }
     }
 
     /**

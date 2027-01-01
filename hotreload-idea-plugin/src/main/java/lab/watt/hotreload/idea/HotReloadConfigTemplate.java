@@ -18,6 +18,10 @@ public final class HotReloadConfigTemplate {
         out.append("# hotreload.watch=your-app/target/classes\n");
         out.append("# 自动监听 java.class.path 中的所有目录（默认 true）\n");
         out.append("# hotreload.auto-watch-classpath=true\n");
+        out.append("# 类路径覆盖目录，逗号或分号分隔：已加载类来自 jar/fat-jar/原始 classpath 时，覆盖目录同名 .class 优先用于重定义/安全门/未变判断；覆盖目录同时纳入监听并触发重载（默认空）\n");
+        out.append("# hotreload.extra-classpath=\n");
+        out.append("# 外部资源目录，逗号或分号分隔：资源文件变化触发资源刷新流程（Thymeleaf/FreeMarker/静态资源/配置）（默认空）\n");
+        out.append("# hotreload.watch-resources=\n");
         out.append("# 文件事件合并窗口（毫秒，最小 50，默认 400）\n");
         out.append("# hotreload.debounce=400\n");
         out.append("# 日志级别：DEBUG / INFO / WARN / ERROR（默认 INFO）\n");

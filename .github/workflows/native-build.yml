@@ -1,0 +1,66 @@
+name: native-build
+
+on:
+  push:
+    paths:
+      - 'native/**'
+      - 'hotreload-core/src/main/java/lab/watt/hotreload/core/redefine/NativeHeapScanner*.java'
+      - 'hotreload-core/src/test/java/lab/watt/hotreload/core/redefine/NativeHeapScannerNativeCheck.java'
+      - '.github/workflows/native-build.yml'
+  workflow_dispatch:
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Compile core + tests
+        run: mvn -B -pl hotreload-core -am -DskipTests test-compile
+      - name: Generate JNI header
+        run: |
+          mkdir -Force .temp/jni | Out-Null
+          javac -encoding UTF-8 -cp "hotreload-core/target/classes" -h .temp/jni -d .temp/jni `
+            hotreload-core/src/main/java/lab/watt/hotreload/core/redefine/NativeHeapScannerJni.java
+      - name: Configure CMake
+        run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build native DLL
+        run: cmake --build native/build --config Release
+      - name: Native JVMTI smoke test
+        run: |
+          $dll = Get-ChildItem native/build -Recurse -Filter hotreload_native.dll | Select-Object -First 1
+          if (-not $dll) { throw "hotreload_native.dll not found" }
+          $dir = $dll.Directory.FullName
+          java "-agentpath:$($dll.FullName)" "-Dhotreload.native.scan=true" "-Djava.library.path=$dir" `
+               -cp "hotreload-core/target/classes;hotreload-core/target/test-classes" `
+               lab.watt.hotreload.core.redefine.NativeHeapScannerNativeCheck
+
+  native-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Compile core + tests
+        run: mvn -B -pl hotreload-core -am -DskipTests test-compile
+      - name: Configure CMake
+        run: cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+      - name: Build native SO
+        run: cmake --build native/build --config Release
+      - name: Native JVMTI smoke test
+        run: |
+          so=$(find native/build -name 'libhotreload_native.so' | head -n 1)
+          test -n "$so" || { echo "libhotreload_native.so not found"; exit 1; }
+          dir=$(dirname "$so")
+          java "-agentpath:$so" -Dhotreload.native.scan=true -Djava.library.path="$dir" \
+               -cp "hotreload-core/target/classes:hotreload-core/target/test-classes" \
+               lab.watt.hotreload.core.redefine.NativeHeapScannerNativeCheck

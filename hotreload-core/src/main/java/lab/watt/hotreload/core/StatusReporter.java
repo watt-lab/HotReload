@@ -26,31 +26,65 @@ public final class StatusReporter {
 
     private static volatile Path statusFile;
     private static volatile String mode = "standard";
+    /** 启动阶段耗时摘要（agent 启动完成时写入），随每次状态文件更新一并落盘。 */
+    private static volatile String startupTimings;
+    /** JBR 预检运行模式：structure / method-body。 */
+    private static volatile String runMode = "method-body";
+    /** JBR 预检提示列表（单行拼接），随状态文件落盘并经 /status 暴露。 */
+    private static volatile List<String> warnings = List.of();
 
     private StatusReporter() {
     }
 
     public static void configure(Path file, String redefinitionMode) {
+        configure(file, redefinitionMode, "method-body", List.of());
+    }
+
+    /**
+     * 配置状态文件、重定义模式、运行模式与 JBR 预检提示；运行模式与提示随状态文件一并落盘。
+     */
+    public static void configure(Path file, String redefinitionMode, String runMode, List<String> warnings) {
         statusFile = file;
         mode = redefinitionMode == null ? "standard" : redefinitionMode;
-        write("started", List.of(), List.of(), List.of(), List.of(), List.of());
+        StatusReporter.runMode = (runMode == null || runMode.isBlank()) ? "method-body" : runMode;
+        StatusReporter.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        write("started", List.of(), List.of(), List.of(), List.of(), List.of(), null);
+    }
+
+    /**
+     * 记录启动阶段耗时摘要（配置/插件初始化/watch/control），随状态文件一并落盘并经 /status 暴露。
+     */
+    public static void setStartupTimings(String encoded) {
+        startupTimings = (encoded == null || encoded.isBlank()) ? null : encoded;
     }
 
     public static void report(List<String> redefinedClasses, List<String> resources,
                               List<String> failed, List<String> hints) {
-        report(redefinedClasses, resources, failed, hints, List.of());
+        report(redefinedClasses, resources, failed, hints, List.of(), null);
     }
 
     public static void report(List<String> redefinedClasses, List<String> resources,
                               List<String> failed, List<String> hints,
                               List<RedefinitionResult.Outcome> outcomes) {
+        report(redefinedClasses, resources, failed, hints, outcomes, null);
+    }
+
+    /**
+     * 带分阶段耗时的重载上报：{@code timings} 非空时写入 {@code timings.*} 属性，
+     * 经 /status 的 lastReload.timings 暴露。
+     */
+    public static void report(List<String> redefinedClasses, List<String> resources,
+                              List<String> failed, List<String> hints,
+                              List<RedefinitionResult.Outcome> outcomes,
+                              ReloadTimings timings) {
         String status = (failed == null || failed.isEmpty()) ? "reloaded" : "failed";
-        write(status, redefinedClasses, resources, failed, hints, outcomes);
+        write(status, redefinedClasses, resources, failed, hints, outcomes, timings);
     }
 
     private static void write(String status, List<String> redefined, List<String> resources,
                               List<String> failed, List<String> hints,
-                              List<RedefinitionResult.Outcome> outcomes) {
+                              List<RedefinitionResult.Outcome> outcomes,
+                              ReloadTimings timings) {
         Path file = statusFile;
         if (file == null) {
             return;
@@ -67,6 +101,15 @@ public final class StatusReporter {
             properties.setProperty("failed", String.join("; ", safe(failed)));
             properties.setProperty("hints", String.join("; ", safe(hints)));
             properties.setProperty("outcomes", formatOutcomes(outcomes));
+            properties.setProperty("runMode", runMode);
+            properties.setProperty("warnings", String.join("; ", warnings));
+            if (timings != null) {
+                timings.store(properties);
+            }
+            String startup = startupTimings;
+            if (startup != null) {
+                properties.setProperty("startupTimings", startup);
+            }
             try {
                 Path absolute = file.toAbsolutePath();
                 Path parent = absolute.getParent();

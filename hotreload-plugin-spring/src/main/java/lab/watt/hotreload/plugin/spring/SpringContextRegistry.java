@@ -28,6 +28,11 @@ public final class SpringContextRegistry {
         try {
             if (CONTEXTS.add(context)) {
                 HotReloadLog.info("[spring] application context registered: " + context.getDisplayName());
+                try {
+                    SpringHibernateRefresher.captureBaselines(context);
+                } catch (Throwable t) {
+                    HotReloadLog.debug("[spring] Hibernate entity baseline capture skipped: " + t);
+                }
             }
             // 配置中心（Nacos/Apollo）变更联动：监听 EnvironmentChangeEvent 等带变更键的事件（幂等、失败隔离）
             SpringEnvironmentChangeBridge.install(context);

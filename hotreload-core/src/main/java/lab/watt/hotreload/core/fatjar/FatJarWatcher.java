@@ -15,6 +15,7 @@ import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,10 +41,12 @@ public final class FatJarWatcher implements AutoCloseable {
     private final Path classesRoot;
     private final long debounceMillis;
     private final Consumer<FileChange> listener;
+    private final Runnable libChangedListener;
     private final WatchService watchService;
     private final AtomicBoolean running = new AtomicBoolean();
     private final Object reloadLock = new Object();
     private Map<String, FatJarSupport.EntrySnapshot> snapshot;
+    private Map<String, FatJarSupport.EntrySnapshot> libSnapshot;
     private JarStamp lastKnownStamp;
     private Thread thread;
 
@@ -59,14 +62,34 @@ public final class FatJarWatcher implements AutoCloseable {
                          Map<String, FatJarSupport.EntrySnapshot> initialSnapshot,
                          long debounceMillis,
                          Consumer<FileChange> listener) throws IOException {
+        this(fatJar, classesRoot, initialSnapshot, debounceMillis, listener, null);
+    }
+
+    /**
+     * @param libChangedListener BOOT-INF/lib 依赖 jar 变化回调（通常触发 Fast Restart）；null 表示忽略
+     */
+    public FatJarWatcher(Path fatJar,
+                         Path classesRoot,
+                         Map<String, FatJarSupport.EntrySnapshot> initialSnapshot,
+                         long debounceMillis,
+                         Consumer<FileChange> listener,
+                         Runnable libChangedListener) throws IOException {
         this.fatJar = Objects.requireNonNull(fatJar, "fatJar").toAbsolutePath().normalize();
         this.classesRoot = Objects.requireNonNull(classesRoot, "classesRoot").toAbsolutePath().normalize();
         Map<String, FatJarSupport.EntrySnapshot> initial = initialSnapshot == null ? Map.of() : initialSnapshot;
         this.snapshot = Collections.unmodifiableMap(new LinkedHashMap<>(initial));
         this.debounceMillis = Math.max(0L, debounceMillis);
         this.listener = Objects.requireNonNull(listener, "listener");
+        this.libChangedListener = libChangedListener;
         this.watchService = FileSystems.getDefault().newWatchService();
         this.lastKnownStamp = currentStamp();
+        Map<String, FatJarSupport.EntrySnapshot> initialLibs = Map.of();
+        try {
+            initialLibs = FatJarSupport.snapshotLibs(this.fatJar);
+        } catch (IOException | RuntimeException e) {
+            HotReloadLog.debug("cannot snapshot fat-jar BOOT-INF/lib entries for " + this.fatJar + ": " + e);
+        }
+        this.libSnapshot = Collections.unmodifiableMap(new LinkedHashMap<>(initialLibs));
     }
 
     /**
@@ -106,10 +129,16 @@ public final class FatJarWatcher implements AutoCloseable {
     boolean reloadFromJar() {
         synchronized (reloadLock) {
             Path staging = null;
-            Map<String, FatJarSupport.EntrySnapshot> current;
+            Map<String, FatJarSupport.EntrySnapshot> current = null;
+            Map<String, FatJarSupport.EntrySnapshot> currentMeta;
+            Map<String, FatJarSupport.EntrySnapshot> currentLibs;
             try {
-                staging = Files.createTempDirectory("hotreload-fatjar-staging-");
-                current = FatJarSupport.extract(fatJar, staging);
+                currentMeta = FatJarSupport.snapshotClassesMeta(fatJar);
+                currentLibs = FatJarSupport.snapshotLibs(fatJar);
+                if (!snapshot.equals(currentMeta)) {
+                    staging = Files.createTempDirectory("hotreload-fatjar-staging-");
+                    current = FatJarSupport.extract(fatJar, staging);
+                }
             } catch (IOException | RuntimeException e) {
                 HotReloadLog.debug("skip fat-jar reload, cannot read " + fatJar + " yet: " + e);
                 if (staging != null) {
@@ -119,41 +148,75 @@ public final class FatJarWatcher implements AutoCloseable {
             }
             try {
                 Map<String, FatJarSupport.EntrySnapshot> previous = snapshot;
-                List<FileChange> changes = FatJarSupport.diff(previous, current, classesRoot);
-                Map<String, FatJarSupport.EntrySnapshot> updated = new LinkedHashMap<>(previous);
                 int applied = 0;
-                for (FileChange change : changes) {
-                    String relative = relativePath(change.path());
-                    if (relative == null) {
-                        continue;
-                    }
-                    try {
-                        applyChange(change, staging, relative);
-                        if (change.kind() == FileChangeKind.DELETE) {
-                            updated.remove(relative);
-                        } else {
-                            updated.put(relative, current.get(relative));
+                if (current != null) {
+                    List<FileChange> changes = FatJarSupport.diff(previous, current, classesRoot);
+                    Map<String, FatJarSupport.EntrySnapshot> updated = new LinkedHashMap<>(previous);
+                    for (FileChange change : changes) {
+                        String relative = relativePath(change.path());
+                        if (relative == null) {
+                            continue;
                         }
-                        applied++;
-                    } catch (IOException | RuntimeException e) {
-                        // 单条目失败隔离：保留旧快照状态，下次重建时重新尝试
-                        HotReloadLog.warn("failed to apply fat-jar change " + change.kind() + " " + change.path()
-                                + ": " + e);
-                        continue;
+                        try {
+                            applyChange(change, staging, relative);
+                            if (change.kind() == FileChangeKind.DELETE) {
+                                updated.remove(relative);
+                            } else {
+                                updated.put(relative, current.get(relative));
+                            }
+                            applied++;
+                        } catch (IOException | RuntimeException e) {
+                            // 单条目失败隔离：保留旧快照状态，下次重建时重新尝试
+                            HotReloadLog.warn("failed to apply fat-jar change " + change.kind() + " " + change.path()
+                                    + ": " + e);
+                            continue;
+                        }
+                        notifyListener(change);
                     }
-                    notifyListener(change);
+                    snapshot = Collections.unmodifiableMap(updated);
                 }
-                snapshot = Collections.unmodifiableMap(updated);
+                boolean libsChanged = !libSnapshot.equals(currentLibs);
+                if (libsChanged) {
+                    List<String> changedLibs = changedLibEntries(libSnapshot, currentLibs);
+                    libSnapshot = Collections.unmodifiableMap(new LinkedHashMap<>(currentLibs));
+                    HotReloadLog.info("fat-jar dependency lib(s) changed " + fatJar + ": " + changedLibs
+                            + " (restart required)");
+                }
                 if (applied > 0) {
                     HotReloadLog.info("fat-jar updated " + fatJar + ": applied " + applied + " class/resource change(s)");
-                } else {
+                } else if (!libsChanged) {
                     HotReloadLog.debug("fat-jar rebuilt without BOOT-INF/classes changes: " + fatJar);
+                }
+                if (libsChanged && libChangedListener != null) {
+                    try {
+                        libChangedListener.run();
+                    } catch (Throwable t) {
+                        HotReloadLog.warn("fat-jar lib changed listener failed: " + t, t);
+                    }
                 }
                 return true;
             } finally {
-                FatJarSupport.deleteRecursively(staging);
+                if (staging != null) {
+                    FatJarSupport.deleteRecursively(staging);
+                }
             }
         }
+    }
+
+    private static List<String> changedLibEntries(Map<String, FatJarSupport.EntrySnapshot> previous,
+                                                  Map<String, FatJarSupport.EntrySnapshot> current) {
+        List<String> changed = new ArrayList<>();
+        for (Map.Entry<String, FatJarSupport.EntrySnapshot> entry : new java.util.TreeMap<>(current).entrySet()) {
+            if (!entry.getValue().equals(previous.get(entry.getKey()))) {
+                changed.add(entry.getKey());
+            }
+        }
+        for (String oldName : new java.util.TreeSet<>(previous.keySet())) {
+            if (!current.containsKey(oldName)) {
+                changed.add(oldName + " (removed)");
+            }
+        }
+        return changed;
     }
 
     private void registerJarDirectory() {

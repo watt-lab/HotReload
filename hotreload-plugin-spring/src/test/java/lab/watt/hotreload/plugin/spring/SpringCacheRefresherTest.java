@@ -50,6 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SpringCacheRefresherTest {
@@ -316,7 +317,7 @@ class SpringCacheRefresherTest {
     }
 
     @Test
-    void clearsAspectJAdvisorCaches() {
+    void invalidatesAspectJAdvisorIndexWithoutPoisoningBuilder() {
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(PlainConfig.class)) {
             SpringContextRegistry.registerContext(context);
             // 测试类路径不含 aspectjweaver，直接构造真实的创建器与 builder，避免初始化 AspectJ 表达式解析器
@@ -326,17 +327,21 @@ class SpringCacheRefresherTest {
             assertTrue(SpringFieldSupport.writeField(creator, "aspectJAdvisorsBuilder", builder));
             context.getBeanFactory().registerSingleton("testAspectJAutoProxyCreator", creator);
 
+            // 模拟 Spring 首次 buildAspectJAdvisors() 后的状态：索引非空 + 缓存有内容
+            // （singleton aspect 的 advisors 只进 advisorsCache，aspectFactoryCache 为空）
+            assertTrue(SpringFieldSupport.writeField(builder, "aspectBeanNames", List.of("dummyAspect")));
             Map<Object, Object> advisorsCache = rawMapField(builder, "advisorsCache");
-            Map<Object, Object> aspectFactoryCache = rawMapField(builder, "aspectFactoryCache");
             advisorsCache.put("dummyAspect", List.of());
-            aspectFactoryCache.put("dummyAspect", "marker");
             assertFalse(advisorsCache.isEmpty());
-            assertFalse(aspectFactoryCache.isEmpty());
 
             SpringCacheRefresher.refreshForClasses(List.of(PlainBean.class));
 
-            assertTrue(advisorsCache.isEmpty());
-            assertTrue(aspectFactoryCache.isEmpty());
+            assertNull(SpringFieldSupport.readField(builder, "aspectBeanNames"),
+                    "应重置 aspectBeanNames 索引，让下次 buildAspectJAdvisors() 全量重建");
+            // 回归：旧实现清空缓存但保留 aspectBeanNames，下次构建切面 advisor 时会抛
+            // IllegalStateException: Factory must not be null，导致之后所有 Bean 创建失败
+            assertDoesNotThrow(() -> builder.buildAspectJAdvisors());
+            assertEquals(List.of(), builder.buildAspectJAdvisors());
         }
     }
 

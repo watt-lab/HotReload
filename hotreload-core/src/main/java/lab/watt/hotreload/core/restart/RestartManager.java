@@ -38,8 +38,10 @@ import java.util.jar.Manifest;
  *       由 Spring Boot 启动器创建新的 LaunchedClassLoader 读取重建后的 jar；TCCL 同样设为新的
  *       {@link RestartClassLoader}。前提是原 jar 已被重新构建（fat-jar 场景由 FatJarWatcher 监听并回放，
  *       重启后新启动器从重建后的 jar 加载类）。</li>
- *   <li>其它启动形态（{@code -m} 模块、{@code @argfile}、jar 缺失或无 {@code Main-Class}）视为不支持，
- *       记 warn 并跳过（不关闭上下文）。</li>
+ *   <li>{@code java -m module/MainClass [args]} / {@code --module module/MainClass}：解析斜杠后的主类名，
+ *       通过新的 {@link RestartClassLoader} 加载并调用 main；兼容部分 JDK 仅记录 {@code module/MainClass} 的形态。</li>
+ *   <li>{@code java @argfile ...}：展开 JDK argfile（单双引号与 # 注释），再按上述形态解析；jar 缺失、
+ *       无 {@code Main-Class} 或无法解析的启动命令记 warn 并跳过（不关闭上下文）。</li>
  * </ul>
  *
  * <p>限制与风险：</p>
@@ -169,7 +171,10 @@ public final class RestartManager {
      *       也兼容字符串中保留 {@code -jar} 前缀的情况，如 {@code -jar app.jar [args]}），解析为 jar 绝对路径 + 剩余参数；
      *       {@code mainClass} 留空，由 {@link #readJarMainClass(Path)} 从 {@code MANIFEST.MF} 读取。</li>
      *   <li>{@code -cp} 形态：首 token 为主类名，其余为 main 参数。</li>
-     *   <li>其它非标准启动形式（{@code -m}、{@code @argfile}、仅 {@code -jar} 无路径等）返回 null（不支持）。</li>
+     *   <li>{@code -m module/MainClass} / {@code --module module/MainClass}：解析斜杠后的主类名 + 剩余参数
+     *       （module 启动下若主类位于 watchRoots/classpath 可正常快速重启；模块路径类依赖由父加载器提供）。</li>
+     *   <li>{@code @argfile}：展开 JDK argfile（支持单双引号与 # 注释）后递归解析，最多展开一层。</li>
+     *   <li>其它非标准启动形式（缺少参数、{@code -cp ...}、仅 {@code -jar} 无路径等）返回 null（不支持）。</li>
      * </ul>
      */
     static MainCommand parseJavaCommand(String rawCommand) {
@@ -180,17 +185,44 @@ public final class RestartManager {
         if (trimmed.isEmpty()) {
             return null;
         }
-        String[] tokens = trimmed.split("\\s+");
-        String first = tokens[0];
+        List<String> tokens = new ArrayList<>(List.of(trimmed.split("\\s+")));
+        return parseJavaTokens(tokens, 0);
+    }
+
+    private static MainCommand parseJavaTokens(List<String> tokens, int argfileDepth) {
+        if (tokens == null || tokens.isEmpty()) {
+            return null;
+        }
+        String first = tokens.get(0);
+        if (first.startsWith("@")) {
+            if (argfileDepth >= 2) {
+                return null;
+            }
+            List<String> expanded = readArgFile(first.substring(1));
+            if (expanded == null || expanded.isEmpty()) {
+                return null;
+            }
+            return parseJavaTokens(expanded, argfileDepth + 1);
+        }
+        if ("-m".equals(first) || "--module".equals(first)) {
+            if (tokens.size() < 2) {
+                return null;
+            }
+            String mainClass = moduleMainClass(tokens.get(1));
+            if (mainClass == null) {
+                return null;
+            }
+            return new MainCommand(mainClass, tokens.subList(2, tokens.size()));
+        }
 
         // -jar 形态：确定 jar 路径 token 与参数起始下标
         String jarToken = null;
         int argsStart = 1;
         if ("-jar".equals(first)) {
-            if (tokens.length < 2) {
+            if (tokens.size() < 2) {
                 return null;
             }
-            jarToken = tokens[1];
+            jarToken = tokens.get(1);
             argsStart = 2;
         } else if (!first.startsWith("-") && !first.startsWith("@")
                 && first.toLowerCase(Locale.ROOT).endsWith(".jar")) {
@@ -202,22 +234,123 @@ public final class RestartManager {
             if (jarPath == null) {
                 return null;
             }
-            List<String> args = new ArrayList<>(Math.max(0, tokens.length - argsStart));
-            for (int i = argsStart; i < tokens.length; i++) {
-                args.add(tokens[i]);
+            return new MainCommand(null, jarPath, tokens.subList(argsStart, tokens.size()));
+        }
+
+        // 无 -m 前缀的 module/mainClass（部分 JDK 启动形态 sun.java.command 只记录主类 spec）
+        if (!first.startsWith("-") && first.indexOf('/') > 0 && first.indexOf('\\') < 0) {
+            String mainClass = moduleMainClass(first);
+            if (mainClass != null) {
+                return new MainCommand(mainClass, tokens.subList(1, tokens.size()));
             }
-            return new MainCommand(null, jarPath, args);
         }
 
         if (first.startsWith("-") || first.startsWith("@")
                 || first.contains("/") || first.contains("\\")) {
             return null;
         }
-        List<String> args = new ArrayList<>(Math.max(0, tokens.length - 1));
-        for (int i = 1; i < tokens.length; i++) {
-            args.add(tokens[i]);
+        return new MainCommand(first, tokens.subList(1, tokens.size()));
+    }
+
+    private static String moduleMainClass(String moduleMain) {
+        if (moduleMain == null || moduleMain.startsWith("-") || moduleMain.startsWith("@")) {
+            return null;
         }
-        return new MainCommand(first, args);
+        int slash = moduleMain.indexOf('/');
+        if (slash <= 0 || slash != moduleMain.lastIndexOf('/') || slash == moduleMain.length() - 1) {
+            return null;
+        }
+        String module = moduleMain.substring(0, slash);
+        String mainClass = moduleMain.substring(slash + 1);
+        if (module.isBlank() || mainClass.isBlank() || mainClass.startsWith("-")) {
+            return null;
+        }
+        return mainClass;
+    }
+
+    /**
+     * 展开 @argfile：支持引号包裹参数与 # 开头注释；文件不存在/不可读返回 null。
+     */
+    private static List<String> readArgFile(String pathToken) {
+        if (pathToken == null || pathToken.isBlank()) {
+            HotReloadLog.warn("fast restart skipped: empty @argfile path");
+            return null;
+        }
+        try {
+            Path argFile = Paths.get(pathToken).toAbsolutePath().normalize();
+            if (!Files.isRegularFile(argFile)) {
+                HotReloadLog.warn("fast restart skipped: @argfile not found: " + argFile);
+                return null;
+            }
+            return tokenizeArgFile(Files.readString(argFile));
+        } catch (IOException | RuntimeException e) {
+            HotReloadLog.warn("fast restart skipped: cannot read @argfile " + pathToken + ": " + e);
+            return null;
+        }
+    }
+
+    static List<String> tokenizeArgFile(String content) {
+        List<String> tokens = new ArrayList<>();
+        if (content == null || content.isEmpty()) {
+            return tokens;
+        }
+        StringBuilder current = new StringBuilder();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        boolean hasToken = false;
+        for (int i = 0; i < content.length(); i++) {
+            char c = content.charAt(i);
+            if (inSingle) {
+                if (c == '\'') {
+                    inSingle = false;
+                } else {
+                    current.append(c);
+                }
+                continue;
+            }
+            if (inDouble) {
+                if (c == '"') {
+                    inDouble = false;
+                } else if (c == '\\' && i + 1 < content.length()) {
+                    current.append(content.charAt(++i));
+                } else {
+                    current.append(c);
+                }
+                continue;
+            }
+            if (c == '#') {
+                // 注释到行尾
+                while (i < content.length() && content.charAt(i) != '\n' && content.charAt(i) != '\r') {
+                    i++;
+                }
+                if (hasToken) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                    hasToken = false;
+                }
+                continue;
+            }
+            if (Character.isWhitespace(c)) {
+                if (hasToken) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                    hasToken = false;
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                inSingle = c == '\'';
+                inDouble = c == '"';
+                hasToken = true;
+                continue;
+            }
+            current.append(c);
+            hasToken = true;
+        }
+        if (hasToken) {
+            tokens.add(current.toString());
+        }
+        return tokens;
     }
 
     /**
@@ -277,6 +410,23 @@ public final class RestartManager {
         }
         HotReloadLog.warn("hot reload requires restart, scheduling fast restart: hints="
                 + result.failureHints());
+        scheduleFastRestart();
+    }
+
+    /**
+     * 插件/监听器主动请求重启兜底（如 fat-jar 内 BOOT-INF/lib 依赖变化、Hibernate 实体结构变更）：
+     * 异步执行快速重启，不阻塞调用线程。
+     */
+    public void requestRestart(String reason) {
+        if (!enabled) {
+            HotReloadLog.debug("fast restart disabled (hotreload.fast-restart=false), skip restart: " + reason);
+            return;
+        }
+        HotReloadLog.warn("hot reload requires restart, scheduling fast restart: " + reason);
+        scheduleFastRestart();
+    }
+
+    private void scheduleFastRestart() {
         Thread trigger = new Thread(() -> {
             try {
                 if (!restart()) {
@@ -304,8 +454,9 @@ public final class RestartManager {
         }
         MainCommand command = parseJavaCommand(System.getProperty("sun.java.command"));
         if (command == null) {
-            HotReloadLog.warn("fast restart skipped: unsupported launch command, only 'java -cp ... MainClass' and "
-                    + "'java -jar app.jar' are supported: " + System.getProperty("sun.java.command"));
+            HotReloadLog.warn("fast restart skipped: unsupported launch command, only 'java -cp ... MainClass', "
+                    + "'java -jar app.jar', 'java -m module/MainClass' and '@argfile' are supported: "
+                    + System.getProperty("sun.java.command"));
             return false;
         }
         // -jar 模式先解析出 Main-Class；读取失败视为不支持，在关闭上下文/计次之前直接跳过

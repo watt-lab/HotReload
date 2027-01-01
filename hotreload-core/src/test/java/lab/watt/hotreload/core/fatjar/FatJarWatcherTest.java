@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -77,6 +78,36 @@ class FatJarWatcherTest {
             assertTrue(watcher.reloadFromJar(), "无变化时应可正常读取且不产生事件");
             assertTrue(events.isEmpty(), "未变化的 jar 不应重复发事件: " + events);
             assertEquals(3, watcher.snapshot().size());
+        }
+    }
+
+    @Test
+    void bootInfLibChangeTriggersRestartCallbackOnlyOnce() throws Exception {
+        Path jar = tempDir.resolve("app.jar");
+        Map<String, byte[]> entries = new LinkedHashMap<>();
+        entries.put("BOOT-INF/classes/com/example/Foo.class", new byte[]{1, 2, 3});
+        entries.put("BOOT-INF/lib/dep-a.jar", new byte[]{10, 20});
+        writeJar(jar, entries);
+
+        Path classes = tempDir.resolve("classes");
+        Map<String, FatJarSupport.EntrySnapshot> snapshot = FatJarSupport.extract(jar, classes);
+        List<FileChange> events = new ArrayList<>();
+        AtomicInteger libChanges = new AtomicInteger();
+
+        try (FatJarWatcher watcher = new FatJarWatcher(jar, classes, snapshot, 50L,
+                events::add, libChanges::incrementAndGet)) {
+            assertTrue(watcher.reloadFromJar());
+            assertEquals(0, libChanges.get(), "依赖未变化时不应触发重启回调");
+            assertTrue(events.isEmpty());
+
+            entries.put("BOOT-INF/lib/dep-a.jar", new byte[]{30, 40, 50});
+            writeJar(jar, entries);
+            assertTrue(watcher.reloadFromJar());
+            assertEquals(1, libChanges.get(), "BOOT-INF/lib 依赖变化应触发 Fast Restart 回调");
+            assertTrue(events.isEmpty(), "依赖 jar 变化不应回放为 class/resource 事件: " + events);
+
+            assertTrue(watcher.reloadFromJar());
+            assertEquals(1, libChanges.get(), "相同依赖快照不应重复触发重启");
         }
     }
 

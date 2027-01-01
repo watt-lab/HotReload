@@ -42,11 +42,11 @@ public final class StaticFieldRefresher {
     /** 值无法转换为目标字段类型时的内部失败标记。 */
     private static final Object COERCE_FAILED = new Object();
 
-    private final List<Path> watchRoots;
+    private final List<Path> classRoots;
     private final boolean resetStatics;
 
-    public StaticFieldRefresher(List<Path> watchRoots, boolean resetStatics) {
-        this.watchRoots = List.copyOf(watchRoots);
+    public StaticFieldRefresher(List<Path> classRoots, boolean resetStatics) {
+        this.classRoots = List.copyOf(classRoots);
         this.resetStatics = resetStatics;
     }
 
@@ -405,7 +405,7 @@ public final class StaticFieldRefresher {
 
     private byte[] readClassBytes(String className) {
         String relative = className.replace('.', '/') + ".class";
-        for (Path root : watchRoots) {
+        for (Path root : classRoots) {
             Path candidate = root.resolve(relative);
             if (Files.isRegularFile(candidate)) {
                 try {

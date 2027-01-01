@@ -1,6 +1,8 @@
 package lab.watt.hotreload.core.redefine;
 
 import lab.watt.hotreload.core.HotReloadLog;
+import lab.watt.hotreload.core.redefine.initfix.InitFixEngine;
+import lab.watt.hotreload.core.redefine.initfix.InitFixPlan;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
@@ -1179,16 +1181,36 @@ public final class InstanceFieldInitSupport {
     /**
      * 重定义成功后调用：提取新增实例字段常量初值，并写入所有仍存活的已跟踪实例。
      * 每个字段/实例异常隔离，失败只告警。
+     *
+     * <p>优先走 InitFix v2（条件写 + 切片回放 + 台账）；计划为空或分析失败时回退旧常量写路径，
+     * 保持既有行为兼容。</p>
      */
     public static void applyNewFieldInitializers(Class<?> targetClass, byte[] newClassBytes,
                                                  Set<String> oldFieldKeys) {
         if (targetClass == null || newClassBytes == null) {
             return;
         }
-        List<Object> instances = TrackedInstances.snapshot(targetClass);
+        List<Object> instances = TrackedInstances.snapshotFor(targetClass);
         if (instances.isEmpty()) {
             return;
         }
+        try {
+            InitFixPlan initFixPlan = InitFixEngine.analyze(targetClass.getName(), targetClass,
+                    oldFieldKeys, newClassBytes, targetClass.getClassLoader());
+            if (InitFixEngine.hasInstanceFieldWork(initFixPlan)) {
+                InitFixEngine.apply(initFixPlan, targetClass);
+                return;
+            }
+        } catch (Throwable t) {
+            HotReloadLog.debug("[instance-init] InitFix v2 apply failed for "
+                    + targetClass.getName() + ", fallback to legacy path: " + t);
+        }
+        legacyApplyNewFieldInitializers(targetClass, newClassBytes, oldFieldKeys, instances);
+    }
+
+    /** 旧路径：提取常量初值并写回已跟踪实例（保持既有测试行为）。 */
+    private static void legacyApplyNewFieldInitializers(Class<?> targetClass, byte[] newClassBytes,
+                                                        Set<String> oldFieldKeys, List<Object> instances) {
         Map<String, Object> initializers =
                 extractNewFieldInitializers(newClassBytes, targetClass, oldFieldKeys);
         if (initializers.isEmpty()) {
@@ -1256,6 +1278,23 @@ public final class InstanceFieldInitSupport {
             HotReloadLog.warn("[instance-init] failed to initialize new field(s) " + fieldNames(fields)
                     + " on " + instances.size() + " tracked instance(s) of " + targetClass.getName());
         }
+    }
+
+    /**
+     * 供 InitFix v2 运行时驱动使用的 Unsafe 实例字段写入（公开供 initfix 包调用）。
+     * Unsafe 不可用返回 false，由驱动回退反射。
+     */
+    public static boolean tryUnsafeWriteInstance(Object target, Field field, Object value) {
+        if (target == null || field == null) {
+            return false;
+        }
+        Object coerced = coerceByDescriptor(value == null ? NULL_VALUE : value,
+                Type.getDescriptor(field.getType()),
+                field.getDeclaringClass() == null ? null : field.getDeclaringClass());
+        if (coerced == COERCE_FAILED) {
+            return false;
+        }
+        return UnsafeAccess.putInstance(target, field, coerced);
     }
 
     private static String fieldNames(Map<Field, Object> fields) {

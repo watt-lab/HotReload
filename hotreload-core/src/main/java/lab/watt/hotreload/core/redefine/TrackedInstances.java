@@ -16,7 +16,8 @@ import java.util.Set;
  * {@link Class} 分桶，每个桶用引用队列 + 弱引用保存实例，不依赖 {@code equals}/{@code hashCode}
  * （按对象身份去重），既避免强引用导致内存泄漏，也避免重写 equals 的类被误判为同一实例。</p>
  *
- * <p>按 {@link ClassValue} 存储分桶，类卸载时桶随之释放；所有操作异常隔离，不影响业务构造器。</p>
+ * <p>{@link #snapshotFor(Class)} 返回目标类自身及其已跟踪子类的实例快照：维护弱引用类索引
+ * （不持有 Class 强引用，类卸载时索引随 GC 清理），线程安全。</p>
  */
 public final class TrackedInstances {
 
@@ -26,6 +27,11 @@ public final class TrackedInstances {
             return new Bucket();
         }
     };
+
+    /** 已跟踪运行时类的弱引用索引（供 snapshotFor 枚举子类实例）。 */
+    private static final List<TrackedClassRef> TRACKED_CLASS_REFS = new ArrayList<>();
+    private static final ReferenceQueue<Class<?>> CLASS_QUEUE = new ReferenceQueue<>();
+    private static final Object CLASS_LOCK = new Object();
 
     private TrackedInstances() {
     }
@@ -38,11 +44,13 @@ public final class TrackedInstances {
             return;
         }
         try {
-            Bucket bucket = BUCKETS.get(instance.getClass());
+            Class<?> runtimeClass = instance.getClass();
+            Bucket bucket = BUCKETS.get(runtimeClass);
             synchronized (bucket) {
                 bucket.drain();
                 bucket.instances.add(new InstanceRef(instance, bucket.queue));
             }
+            rememberTrackedClass(runtimeClass);
         } catch (Throwable ignored) {
             // 异常隔离：跟踪失败绝不影响构造器
         }
@@ -95,6 +103,39 @@ public final class TrackedInstances {
     }
 
     /**
+     * 返回目标类自身及其已跟踪子类的实例快照（父类新增字段需补齐子类实例）。
+     * 维护弱引用类索引 + 引用队列清理，线程安全，不持有 Class 强引用。
+     */
+    public static List<Object> snapshotFor(Class<?> target) {
+        if (target == null) {
+            return List.of();
+        }
+        try {
+            synchronized (CLASS_LOCK) {
+                drainClassQueue();
+                if (TRACKED_CLASS_REFS.isEmpty()) {
+                    return List.of();
+                }
+                List<Object> live = new ArrayList<>();
+                for (TrackedClassRef ref : TRACKED_CLASS_REFS) {
+                    Class<?> runtimeClass = ref.get();
+                    if (runtimeClass == null || runtimeClass == target) {
+                        continue;
+                    }
+                    if (target.isAssignableFrom(runtimeClass)) {
+                        live.addAll(snapshot(runtimeClass));
+                    }
+                }
+                // 目标类自身实例
+                live.addAll(snapshot(target));
+                return Collections.unmodifiableList(live);
+            }
+        } catch (Throwable ignored) {
+            return List.of();
+        }
+    }
+
+    /**
      * 该类仍存活的已跟踪实例数量。
      */
     public static int count(Class<?> type) {
@@ -118,6 +159,26 @@ public final class TrackedInstances {
             }
         } catch (Throwable ignored) {
             // ignore
+        }
+    }
+
+    /** 登记一个已跟踪运行时类到弱引用索引（幂等，按身份去重）。 */
+    private static void rememberTrackedClass(Class<?> runtimeClass) {
+        synchronized (CLASS_LOCK) {
+            drainClassQueue();
+            for (TrackedClassRef ref : TRACKED_CLASS_REFS) {
+                if (ref.get() == runtimeClass) {
+                    return;
+                }
+            }
+            TRACKED_CLASS_REFS.add(new TrackedClassRef(runtimeClass));
+        }
+    }
+
+    private static void drainClassQueue() {
+        Reference<?> ref;
+        while ((ref = CLASS_QUEUE.poll()) != null) {
+            TRACKED_CLASS_REFS.remove(ref);
         }
     }
 
@@ -158,6 +219,33 @@ public final class TrackedInstances {
                 return false;
             }
             Object mine = get();
+            return mine != null && mine == that.get();
+        }
+    }
+
+    /** 已跟踪类的弱引用（按身份比较，类卸载时进入 CLASS_QUEUE 清理）。 */
+    private static final class TrackedClassRef extends WeakReference<Class<?>> {
+        private final int identityHash;
+
+        private TrackedClassRef(Class<?> referent) {
+            super(referent, CLASS_QUEUE);
+            this.identityHash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof TrackedClassRef that)) {
+                return false;
+            }
+            Class<?> mine = get();
             return mine != null && mine == that.get();
         }
     }

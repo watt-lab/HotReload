@@ -43,6 +43,11 @@ public final class FatJarSupport {
     public static final String BOOT_INF_CLASSES_PREFIX = "BOOT-INF/classes/";
 
     /**
+     * Spring Boot 可执行 jar 中依赖 jar 的前缀。
+     */
+    public static final String BOOT_INF_LIB_PREFIX = "BOOT-INF/lib/";
+
+    /**
      * 单个条目的快照：以解压后的字节数与 CRC32 判断内容是否变化。
      */
     public record EntrySnapshot(long size, long crc32) {
@@ -164,6 +169,68 @@ public final class FatJarSupport {
             }
         }
         return Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
+    }
+
+    /**
+     * 统计 fat-jar 内 {@code BOOT-INF/lib/*.jar} 依赖条目快照（相对名 -> size/crc32），
+     * 优先读取 Zip 中央目录元数据（不真正解压依赖 jar），仅在元数据缺失时回退流式计算。
+     */
+    public static Map<String, EntrySnapshot> snapshotLibs(Path fatJar) throws IOException {
+        return snapshotEntries(fatJar, BOOT_INF_LIB_PREFIX);
+    }
+
+    /**
+     * 统计 fat-jar 内 {@code BOOT-INF/classes/} 条目元数据快照，用于在纯依赖变化时跳过 classes 解压。
+     */
+    public static Map<String, EntrySnapshot> snapshotClassesMeta(Path fatJar) throws IOException {
+        return snapshotEntries(fatJar, BOOT_INF_CLASSES_PREFIX);
+    }
+
+    private static Map<String, EntrySnapshot> snapshotEntries(Path fatJar, String prefix) throws IOException {
+        Objects.requireNonNull(fatJar, "fatJar");
+        Map<String, EntrySnapshot> snapshot = new TreeMap<>();
+        try (ZipFile zip = new ZipFile(fatJar.toFile())) {
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String name = entry.getName();
+                if (!name.startsWith(prefix)) {
+                    continue;
+                }
+                String relative = name.substring(prefix.length()).replace('\\', '/');
+                if (relative.isEmpty()) {
+                    continue;
+                }
+                snapshot.put(relative, entrySnapshot(zip, entry));
+            }
+        }
+        return Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
+    }
+
+    private static EntrySnapshot entrySnapshot(ZipFile zip, ZipEntry entry) throws IOException {
+        long size = entry.getSize();
+        long crc = entry.getCrc();
+        if (size >= 0 && crc >= 0) {
+            return new EntrySnapshot(size, crc);
+        }
+        return streamSnapshot(zip, entry);
+    }
+
+    private static EntrySnapshot streamSnapshot(ZipFile zip, ZipEntry entry) throws IOException {
+        CRC32 crc = new CRC32();
+        long size = 0L;
+        byte[] buffer = new byte[8192];
+        try (InputStream in = zip.getInputStream(entry)) {
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                crc.update(buffer, 0, read);
+                size += read;
+            }
+        }
+        return new EntrySnapshot(size, crc.getValue());
     }
 
     /**

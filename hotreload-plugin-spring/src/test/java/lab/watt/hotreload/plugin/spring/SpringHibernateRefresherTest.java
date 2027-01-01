@@ -52,6 +52,36 @@ class SpringHibernateRefresherTest {
         public String name;
     }
 
+    @Entity(name = "HotReloadHibernateTransientEntity")
+    public static class TransientFieldEntity {
+        @Id
+        public Long id;
+        @jakarta.persistence.Transient
+        public String transientField;
+        public transient int javaTransientField;
+
+        @Deprecated
+        public String nonMappingHelper() {
+            return "x";
+        }
+    }
+
+    @Test
+    void mappingFingerprintTracksPersistentFieldsAndSkipsTransientFields() {
+        String fingerprint = SpringHibernateRefresher.mappingFingerprint(TestEntity.class);
+        assertTrue(fingerprint.contains("F|id:java.lang.Long"), fingerprint);
+        assertTrue(fingerprint.contains("F|name:java.lang.String"), fingerprint);
+        assertTrue(fingerprint.contains("jakarta.persistence.Entity"), fingerprint);
+        assertEquals(fingerprint, SpringHibernateRefresher.mappingFingerprint(TestEntity.class));
+
+        String transientFingerprint = SpringHibernateRefresher.mappingFingerprint(TransientFieldEntity.class);
+        assertTrue(transientFingerprint.contains("F|id:java.lang.Long"), transientFingerprint);
+        assertFalse(transientFingerprint.contains("transientField"), transientFingerprint);
+        assertFalse(transientFingerprint.contains("javaTransientField"), transientFingerprint);
+        assertFalse(transientFingerprint.contains("Deprecated"), transientFingerprint);
+        assertFalse(transientFingerprint.contains("nonMappingHelper"), transientFingerprint);
+    }
+
     @MappedSuperclass
     public abstract static class TestMappedSuperclass {
     }
@@ -73,6 +103,33 @@ class SpringHibernateRefresherTest {
     // ------------------------------------------------------------------
     // 真实 Hibernate SessionFactory + H2
     // ------------------------------------------------------------------
+
+    @Test
+    void entityMappingChangeRequestsFastRestart() {
+        String dbName = "hotreload_hibernate_drift_" + System.nanoTime();
+        try (SessionFactory sessionFactory = newSessionFactory(dbName, TestEntity.class);
+             GenericApplicationContext context = new GenericApplicationContext()) {
+            context.registerBean("entityManagerFactory", EntityManagerFactory.class, () -> sessionFactory);
+            context.refresh();
+            SpringContextRegistry.registerContext(context);
+
+            try {
+                java.lang.reflect.Field field = SpringHibernateRefresher.class
+                        .getDeclaredField("MAPPING_FINGERPRINTS");
+                field.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Class<?>, String> fingerprints = (Map<Class<?>, String>) field.get(null);
+                fingerprints.put(TestEntity.class, "stale-baseline");
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+            lab.watt.hotreload.api.RestartRequestBus.clear();
+            SpringHibernateRefresher.refreshForClasses(List.of(TestEntity.class));
+            List<String> requests = lab.watt.hotreload.api.RestartRequestBus.drain();
+            assertTrue(requests.stream().anyMatch(r -> r.contains("Hibernate/JPA entity structure")),
+                    "entity mapping drift should request Fast Restart: " + requests);
+        }
+    }
 
     @Test
     void clearsRealHibernateQueryCachesForEntityClass() {

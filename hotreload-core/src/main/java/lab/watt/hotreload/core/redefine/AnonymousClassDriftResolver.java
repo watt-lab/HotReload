@@ -297,7 +297,17 @@ public final class AnonymousClassDriftResolver {
         if (!ambiguousReasons.isEmpty()) {
             hints.add(hostName + ": 匿名内部类序号漂移无法唯一映射，已跳过该组（宿主类与匿名类均不重定义），"
                     + "请重启应用；原因: " + String.join("; ", ambiguousReasons));
-            return new DriftPlan(hostName, true, Map.of(), Map.of(), Map.of(), Set.of(), Set.of(), hints);
+            // schema 漂移（同名新匿名类结构不一致且无迁移目标）：旧类无法迁移且同名新类存在。
+            // 保留这些旧/新匿名类名（addedNewNames 取同名新类），供引擎判定宿主同原子组必须中止（fail-closed）。
+            // 纯歧义序号漂移（旧类已迁移到其它新类）不在此列。
+            Set<String> schemaDriftOlds = new LinkedHashSet<>();
+            for (String oldName : oldNames) {
+                if (!oldToNew.containsKey(oldName) && newNames.contains(oldName)) {
+                    schemaDriftOlds.add(oldName);
+                }
+            }
+            return new DriftPlan(hostName, true, Map.of(), Map.of(), Map.of(),
+                    schemaDriftOlds, schemaDriftOlds, hints);
         }
 
         // 5) 反向映射（新 → 旧）与改写后的旧类字节
@@ -494,6 +504,28 @@ public final class AnonymousClassDriftResolver {
 
         public Set<String> addedNewNames() {
             return addedNewNames;
+        }
+
+        /**
+         * 该旧匿名类是否因「同名的新的匿名类结构不一致」而不可迁移（schema 漂移），
+         * 而非被整体删除。schema 漂移时宿主新字节码仍引用该名字但构造器/字段表不兼容，
+         * 必须连同宿主一起中止（fail-closed）；单纯删除（同名新类已被其它旧类认领）则只跳过该类。
+         */
+        public boolean isSchemaDriftOld(String oldName) {
+            return unresolvedOldNames.contains(oldName) && addedNewNames.contains(oldName);
+        }
+
+        /**
+         * 是否存在 schema 漂移（同名新匿名类结构不一致且无迁移目标）。存在时宿主同原子组必须
+         * 中止重定义（fail-closed），不能仅跳过匿名类而放行宿主。
+         */
+        public boolean hasSchemaDrift() {
+            for (String oldName : unresolvedOldNames) {
+                if (addedNewNames.contains(oldName)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** 漂移旧匿名类改名后的字节（可直接提交重定义）；非漂移项返回 null。 */

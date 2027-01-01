@@ -1,12 +1,16 @@
 package lab.watt.hotreload.core.redefine;
 
 import lab.watt.hotreload.core.HotReloadLog;
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.ConstantDynamic;
-import org.objectweb.asm.Handle;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
+import lab.watt.hotreload.core.redefine.offset.OffsetBindingIndex;
+import lab.watt.hotreload.core.redefine.offset.OffsetGateConfig;
+import lab.watt.hotreload.core.redefine.offset.OffsetScanner;
+import lab.watt.hotreload.core.redefine.offset.SuperclassDriftGate;
+import lab.watt.hotreload.core.redefine.safety.ClassStructureDiff;
+import lab.watt.hotreload.core.redefine.safety.LocalClassGuard;
+import lab.watt.hotreload.core.redefine.safety.RedefineEntryGate;
+import lab.watt.hotreload.core.redefine.safety.RemovedMemberReaders;
+import lab.watt.hotreload.core.redefine.safety.SafetyCode;
+import lab.watt.hotreload.core.redefine.safety.StructuralChangeDecision;
 
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -20,19 +24,14 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 危险结构变更安全门（保守 fail-closed）。
+ * 危险结构变更安全门 v2（保守 fail-closed，FR-SAFE-01~08）。
  *
- * <p>在把新字节提交给 JVM 之前做三项保守检查：</p>
- * <ul>
- *   <li>删除/修改签名的字段或方法：扫描本批之外已加载类的类文件常量池/指令引用
- *       （Fieldref/Methodref 及 invokedynamic/LDC 中的方法句柄），若仍有外部读者则拒绝该类的重定义；</li>
- *   <li>父类实例字段增删：若堆上存在已加载子类（含非本批子类），拒绝该父类重定义，
- *       避免已存在子类实例的字段布局错位；仅改方法体、静态字段或新增方法不触发；</li>
- *   <li>匿名/合成类成员 schema 变化：字段或方法签名集合发生变化时拒绝并提示重启
- *       （匿名类漂移迁移后的字节结构应与旧匿名类一致，不会触发）。</li>
- * </ul>
+ * <p>在把新字节提交给 JVM 之前做精确结构判决：入口字节合法性、枚举常量顺序、Record 组件、
+ * 局部类编号漂移、匿名/合成类 schema、字段类型/static 翻转、删除成员的批次外读者分析
+ * （{@link RemovedMemberReaders}）、父类实例字段 Phase 1 保守拒绝。逐类给出稳定 code/hint。</p>
  *
- * <p>纯逻辑工具：不调用 Instrumentation 的修改能力，只通过类加载器资源读取外部类字节并缓存。</p>
+ * <p>保持旧构造与 {@link #check(String, List, byte[])} 签名兼容；新增 {@link #analyzeBatch}
+ * 批量入口供引擎一次构建 pre/post 世界。</p>
  */
 final class StructuralChangeSafetyGate {
 
@@ -41,10 +40,22 @@ final class StructuralChangeSafetyGate {
     private final Class<?>[] allLoaded;
     private final Set<String> excludedExact = new HashSet<>();
     private final Set<String> relatedHosts = new HashSet<>();
-    private final Map<Class<?>, ReferenceIndex> referenceCache = new HashMap<>();
+    private final Map<String, StructuralChangeDecision> stuckCache = new HashMap<>();
+    private final Map<String, byte[]> loadedBytes;
+    private final ClassDigestRegistry digestRegistry;
+    private OffsetBindingIndex offsetIndex;
+    /** 本批最终新字节（按类名），供 resource 回退时排除"已是新字节"的假旧字节。 */
+    private Map<String, byte[]> newBytesByClass;
 
     StructuralChangeSafetyGate(Collection<String> batchTargetNames, Class<?>[] allLoaded) {
+        this(batchTargetNames, allLoaded, null);
+    }
+
+    StructuralChangeSafetyGate(Collection<String> batchTargetNames, Class<?>[] allLoaded,
+                              ClassDigestRegistry digestRegistry) {
         this.allLoaded = allLoaded == null ? new Class<?>[0] : allLoaded;
+        this.digestRegistry = digestRegistry;
+        this.loadedBytes = readAllLoadedBytes(this.allLoaded);
         Set<String> targets = batchTargetNames == null ? Set.of() : new HashSet<>(batchTargetNames);
         excludedExact.addAll(targets);
         for (String target : targets) {
@@ -61,169 +72,479 @@ final class StructuralChangeSafetyGate {
     }
 
     /**
-     * 安全门判定结果。
+     * 兼容旧 {@code Decision}：包装 {@link StructuralChangeDecision}，暴露 allowed()/hint()，
+     * 另提供 code()/readerEvidence()。
      */
     static final class Decision {
-        private final boolean allowed;
-        private final String hint;
+        private final StructuralChangeDecision delegate;
 
-        private Decision(boolean allowed, String hint) {
-            this.allowed = allowed;
-            this.hint = hint;
-        }
-
-        static Decision allow() {
-            return new Decision(true, null);
-        }
-
-        static Decision reject(String hint) {
-            return new Decision(false, hint);
+        private Decision(StructuralChangeDecision delegate) {
+            this.delegate = delegate;
         }
 
         boolean allowed() {
-            return allowed;
+            return delegate.allowed();
         }
 
         String hint() {
-            return hint;
+            return delegate.hint();
+        }
+
+        SafetyCode code() {
+            return delegate.code();
+        }
+
+        List<RemovedMemberReaders.ReaderRef> readerEvidence() {
+            return delegate.readerEvidence();
         }
     }
 
     /**
-     * 检查某个待重定义类；返回拒绝时包含带“重启”的可读提示。
+     * 检查某个待重定义类；返回拒绝时包含带“重启”的可读提示（兼容旧调用路径）。
      */
     Decision check(String className, List<Class<?>> oldClasses, byte[] newBytes) {
-        if (className == null || oldClasses == null || oldClasses.isEmpty() || newBytes == null) {
-            return Decision.allow();
-        }
-        AnonymousClassDriftResolver.ClassStructure oldStructure = consistentSnapshot(oldClasses);
-        if (oldStructure == null) {
-            return Decision.reject(className + ": 无法分析旧类结构，保守跳过本次重定义" + RESTART_SUFFIX);
-        }
-        AnonymousClassDriftResolver.ClassStructure newStructure = AnonymousClassDriftResolver.parse(newBytes);
-        if (newStructure == null) {
-            return Decision.reject(className + ": 无法解析新字节码结构，保守跳过本次重定义" + RESTART_SUFFIX);
-        }
-
-        MemberDiff diff = MemberDiff.between(oldStructure, newStructure);
-
-        // 1) 删除/修改签名的成员：检查本批之外已加载类是否仍引用
-        if (!diff.deletedFields.isEmpty() || !diff.deletedMethods.isEmpty()) {
-            String reader = findExternalReader(className, diff);
-            if (reader != null) {
-                String hint = className + ": 删除了被已加载类 " + reader + " 引用的成员 "
-                        + describeDeleted(diff) + RESTART_SUFFIX;
-                HotReloadLog.warn("structural change rejected for " + className
-                        + ": member still referenced by loaded class " + reader);
-                return Decision.reject(hint);
-            }
-        }
-
-        // 2) 父类实例字段增删且存在已加载子类
-        Class<?> oldClass = oldClasses.get(0);
-        if (!diff.oldInstanceFields.equals(diff.newInstanceFields)) {
-            String subclass = findLoadedSubclass(oldClass, className);
-            if (subclass != null) {
-                String hint = className + ": 增删了实例字段但堆上仍存在已加载子类 " + subclass
-                        + "，父类布局变更无法安全热替换" + RESTART_SUFFIX;
-                HotReloadLog.warn("superclass layout change rejected for " + className
-                        + ": loaded subclass " + subclass);
-                return Decision.reject(hint);
-            }
-        }
-
-        // 3) 匿名/合成类成员 schema 变化：保守拒绝
-        if (isAnonymousOrSynthetic(className, oldClass, newBytes)) {
-            boolean fieldsChanged = !new HashSet<>(oldStructure.fields()).equals(new HashSet<>(newStructure.fields()));
-            boolean methodsChanged = !new HashSet<>(oldStructure.methods()).equals(new HashSet<>(newStructure.methods()));
-            if (fieldsChanged || methodsChanged) {
-                String hint = className + ": 匿名/合成类成员结构发生变化，无法安全热替换" + RESTART_SUFFIX;
-                HotReloadLog.warn("anonymous/synthetic class schema change rejected for " + className);
-                return Decision.reject(hint);
-            }
-        }
-        return Decision.allow();
+        StructuralChangeDecision decision = decideSingle(className, oldClasses, newBytes);
+        return new Decision(decision);
     }
 
-    // ------------------------------------------------------------------
-    // 结构差异与外部引用扫描
-    // ------------------------------------------------------------------
+    /**
+     * 单类判定：构建 pre/post 世界 + 该目标的删除成员读者分析，再走规则流水线。
+     */
+    private StructuralChangeDecision decideSingle(String className, List<Class<?>> oldClasses, byte[] newBytes) {
+        if (className == null || oldClasses == null || oldClasses.isEmpty() || newBytes == null) {
+            return StructuralChangeDecision.allow(SafetyCode.ADDED_METHODS_ALLOWED, "no structural change");
+        }
+        this.newBytesByClass = java.util.Map.of(className, newBytes);
+        Map<String, byte[]> loadedBytes = readAllLoadedBytes(allLoaded);
+        Map<String, ClassStructureDiff.ClassInfo> preWorld = ClassStructureDiffMap.buildPreWorld(allLoaded, loadedBytes);
+        Map<String, ClassStructureDiff.ClassInfo> postWorld = new HashMap<>(preWorld);
+        ClassStructureDiff.ClassInfo newInfo = ClassStructureDiff.fromBytes(newBytes);
+        if (newInfo == null) {
+            return StructuralChangeDecision.reject(SafetyCode.REDEFINE_BYTES_INVALID,
+                    className + ": 无法解析新字节码结构，保守跳过本次重定义");
+        }
+        postWorld.put(className.replace('.', '/'), newInfo);
+        ClassStructureDiff.ClassInfo oldInfo = oldClassInfoFor(className, preWorld);
+        if (oldInfo == null) {
+            oldInfo = ClassStructureDiff.fromClass(oldClasses.get(0));
+        }
+        if (oldInfo == null) {
+            return StructuralChangeDecision.reject(SafetyCode.REDEFINE_BYTES_INVALID,
+                    className + ": 无法解析旧类结构，保守跳过本次重定义");
+        }
+        ClassStructureDiff.DiffResult diff = ClassStructureDiff.diff(oldInfo, newInfo);
+        Map<String, ClassStructureDiff.DiffResult> diffs = new HashMap<>();
+        diffs.put(className, diff);
+        RemovedMemberReaders.Analysis removal = removalAnalysisFor(
+                List.of(className), preWorld, postWorld, diffs, loadedBytes);
+        return decideTarget(className, newBytes, diff, oldInfo, removal, allLoaded, preWorld);
+    }
 
-    private static AnonymousClassDriftResolver.ClassStructure consistentSnapshot(List<Class<?>> classes) {
-        AnonymousClassDriftResolver.ClassStructure structure =
-                AnonymousClassDriftResolver.snapshot(classes.get(0));
-        if (structure == null) {
+    /**
+     * 批量分析：一次构建 pre/post 世界，逐类输出 {@link StructuralChangeDecision}。
+     *
+     * @param targets          待重定义目标类名（点分）
+     * @param finalBytes       目标类名 → 最终提交字节
+     * @param allLoaded        全部已加载类
+     */
+    Map<String, StructuralChangeDecision> analyzeBatch(Collection<String> targets,
+                                                         Map<String, byte[]> finalBytes,
+                                                         Class<?>[] allLoaded) {
+        Map<String, StructuralChangeDecision> results = new LinkedHashMap<>();
+        if (targets == null || targets.isEmpty() || finalBytes == null) {
+            return results;
+        }
+        this.newBytesByClass = new HashMap<>(finalBytes);
+        // 1) 构建 pre 世界（读已加载类旧字节）
+        Map<String, byte[]> loadedBytes = readAllLoadedBytes(allLoaded == null ? this.allLoaded : allLoaded);
+        Map<String, ClassStructureDiff.ClassInfo> preWorld = ClassStructureDiffMap.buildPreWorld(
+                allLoaded == null ? this.allLoaded : allLoaded, loadedBytes);
+        // 2) 构建 post 世界（叠加本批新字节）
+        Map<String, ClassStructureDiff.ClassInfo> postWorld = new HashMap<>(preWorld);
+        for (Map.Entry<String, byte[]> entry : finalBytes.entrySet()) {
+            ClassStructureDiff.ClassInfo info = ClassStructureDiff.fromBytes(entry.getValue());
+            if (info != null) {
+                postWorld.put(entry.getKey().replace('.', '/'), info);
+            }
+        }
+
+        // 3) 计算每个目标的 diff
+        Map<String, ClassStructureDiff.DiffResult> diffs = new LinkedHashMap<>();
+        Map<String, ClassStructureDiff.ClassInfo> oldInfos = new HashMap<>();
+        for (String target : targets) {
+            byte[] newBytes = finalBytes.get(target);
+            ClassStructureDiff.ClassInfo oldInfo = oldInfos.computeIfAbsent(target,
+                    k -> oldClassInfoFor(k, preWorld));
+            ClassStructureDiff.ClassInfo newInfo = ClassStructureDiff.fromBytes(newBytes);
+            oldInfos.put(target, oldInfo);
+            if (oldInfo == null || newInfo == null) {
+                results.put(target, StructuralChangeDecision.reject(
+                        SafetyCode.REDEFINE_BYTES_INVALID,
+                        target + ": 无法解析旧/新类结构，保守跳过本次重定义"));
+                continue;
+            }
+            diffs.put(target, ClassStructureDiff.diff(oldInfo, newInfo));
+        }
+
+        // 4) 删除成员读者分析（一次扫描，覆盖全部目标）
+        RemovedMemberReaders.Analysis removal = removalAnalysisFor(targets, preWorld, postWorld, diffs, loadedBytes);
+
+        // 5) 逐类规则判定
+        for (String target : targets) {
+            results.put(target, decideTarget(target, finalBytes.get(target), diffs.get(target),
+                    oldInfos.get(target), removal, allLoaded == null ? this.allLoaded : allLoaded, preWorld));
+        }
+        return results;
+    }
+
+    /**
+     * 对给定目标集合做一次删除成员读者分析（pre/post 世界共享）。
+     */
+    private RemovedMemberReaders.Analysis removalAnalysisFor(Collection<String> targetNames,
+                                                            Map<String, ClassStructureDiff.ClassInfo> preWorld,
+                                                            Map<String, ClassStructureDiff.ClassInfo> postWorld,
+                                                            Map<String, ClassStructureDiff.DiffResult> diffs,
+                                                            Map<String, byte[]> loadedBytes) {
+        Map<String, Set<ClassStructureDiff.MemberRef>> changedMembersByTarget = new HashMap<>();
+        Set<String> batchRelated = new HashSet<>(excludedExact);
+        for (String target : targetNames) {
+            ClassStructureDiff.DiffResult diff = diffs.get(target);
+            if (diff == null) {
+                continue;
+            }
+            Set<ClassStructureDiff.MemberRef> members = new LinkedHashSet<>(diff.removedOrChangedMembers());
+            if (!members.isEmpty()) {
+                changedMembersByTarget.put(target.replace('.', '/'), members);
+            }
+        }
+        if (changedMembersByTarget.isEmpty()) {
+            return new RemovedMemberReaders.Analysis(false, Set.of());
+        }
+        return RemovedMemberReaders.analyze(preWorld, postWorld,
+                targetNames.stream().map(t -> t.replace('.', '/')).toList(),
+                changedMembersByTarget, batchRelated, internal -> loadedBytes.get(internal));
+    }
+
+    private StructuralChangeDecision decideTarget(String className, byte[] newBytes,
+                                                  ClassStructureDiff.DiffResult diff,
+                                                  ClassStructureDiff.ClassInfo oldInfo,
+                                                  RemovedMemberReaders.Analysis removal,
+                                                  Class<?>[] loaded,
+                                                  Map<String, ClassStructureDiff.ClassInfo> preWorld) {
+        String internal = className.replace('.', '/');
+        ClassStructureDiff.ClassInfo newInfo = ClassStructureDiff.fromBytes(newBytes);
+
+        // 1) 入口字节合法性
+        if (!RedefineEntryGate.isValid(newBytes)) {
+            return rejectWithStuck(className, SafetyCode.REDEFINE_BYTES_INVALID,
+                    className + ": 入口字节非法（magic/版本/常量池），保守跳过本次重定义");
+        }
+
+        // 2) 枚举常量顺序/删除
+        if (oldInfo.isEnum() && (diff.enumConstantsRemoved() || diff.enumConstantsReordered())) {
+            return rejectWithStuck(className, SafetyCode.ENUM_ORDER_CHANGED,
+                    className + ": 枚举常量发生重排/前插/删除已有常量，ordinal 会错位，保守跳过本次重定义");
+        }
+
+        // 3) Record 组件变化
+        if (isRecord(newInfo) && diff.recordComponentsChanged()) {
+            return rejectWithStuck(className, SafetyCode.RECORD_COMPONENT_CHANGED,
+                    className + ": Record 组件发生变化，无法安全热替换，保守跳过本次重定义");
+        }
+
+        // 4) 局部类漂移（传入非空 preWorld 以收集同名兄弟局部类）
+        if (LocalClassGuard.hasDrift(internal, oldInfo, newInfo, preWorld)) {
+            return rejectWithStuck(className, SafetyCode.LOCAL_CLASS_DRIFT,
+                    className + ": 局部类编号漂移，无法一一对应，整宿主族跳过本次重定义，请重启应用");
+        }
+
+        // 5) 匿名/合成类 schema 变化
+        if ((newInfo.isAnonymousLike() || newInfo.isSynthetic() || oldInfo.isAnonymousLike() || oldInfo.isSynthetic())
+                && schemaChanged(diff)) {
+            return rejectWithStuck(className, SafetyCode.ANONYMOUS_SYNTHETIC_SCHEMA_CHANGED,
+                    className + ": 匿名/合成类成员 schema 发生变化，保守跳过本次重定义，请重启应用");
+        }
+
+        // 6) 字段类型变化 / static 翻转
+        for (ClassStructureDiff.FieldInfo field : diff.changedFields()) {
+            ClassStructureDiff.FieldInfo oldField = findField(oldInfo, field.name());
+            if (oldField != null && !oldField.descriptor().equals(field.descriptor())) {
+                return rejectWithStuck(className, SafetyCode.FIELD_TYPE_CHANGED,
+                        className + ": 字段 " + field.name() + " 类型由 " + oldField.descriptor()
+                                + " 变为 " + field.descriptor() + "，保守跳过本次重定义");
+            }
+            if (oldField != null && oldField.isStatic() != field.isStatic()) {
+                return rejectWithStuck(className, SafetyCode.FIELD_STATIC_FLIP,
+                        className + ": 字段 " + field.name() + " static/instance 翻转，保守跳过本次重定义");
+            }
+        }
+
+        // 7) 父类实例字段变化 → 偏移/布局安全门（Phase 2），未启用或不可用回退 Phase 1 保守拒绝
+        if (diff.hasAddedInstanceFields() || hasRemovedInstanceFields(diff)) {
+            if (OffsetGateConfig.isEnabled()) {
+                OffsetBindingIndex index = offsetIndex(loaded);
+                SuperclassDriftGate.Verdict verdict = SuperclassDriftGate.decide(
+                        className, oldInfo, newInfo, diff, index, loadedBytes, loaded);
+                if (verdict.applicable()) {
+                    if (!verdict.allowed()) {
+                        return rejectWithStuck(className, verdict.code(), verdict.reason());
+                    }
+                    // 允许：继续后续删除成员分析（step 8）
+                }
+                // 不适用（无已加载子类/无实例字段变化）：继续
+            } else if (hasLoadedSubclass(className, oldInfo, loaded)) {
+                return rejectWithStuck(className, SafetyCode.SUPERCLASS_FIELD_DRIFT,
+                        className + ": 父类实例字段变化但堆上仍存在已加载子类，布局变更无法安全热替换，请重启应用");
+            }
+        }
+
+        // 8) 删除/签名变化成员 → 删除成员读者分析
+        if (diff.hasDeletedOrChangedMembers()) {
+            if (removal != null && removal.dangerous(internal)) {
+                SafetyCode code = pickDeletionCode(removal, internal);
+                String reason = className + ": 删除/签名变化成员仍被批次外读者引用（"
+                        + describeEvidence(removal.evidence(internal)) + "），保守跳过本次重定义";
+                List<RemovedMemberReaders.ReaderRef> evidence = removal.evidence(internal);
+                logSkipped(className, code, reason);
+                return StructuralChangeDecision.reject(code, reason, evidence);
+            }
+            if (removal != null && removal.globalInconclusive() && removal.analyzedTargets().contains(internal)) {
+                String reason = className + ": 删除成员分析存在无法判定的读者（字节缺失/解析失败），fail-closed 跳过本次重定义";
+                logSkipped(className, SafetyCode.DELETED_MEMBER_INCONCLUSIVE, reason);
+                return StructuralChangeDecision.reject(SafetyCode.DELETED_MEMBER_INCONCLUSIVE, reason,
+                        removal.inconclusive().getOrDefault(internal, List.of()));
+            }
+        }
+
+        // 放行：记录新增字段/方法（供日志/InitFix 参考）
+        SafetyCode allowCode;
+        if (oldInfo.isEnum() && isTailAppendEnum(oldInfo, newInfo)) {
+            allowCode = SafetyCode.ENUM_TAIL_APPEND_ALLOWED;
+        } else if (diff.hasAddedInstanceFields()) {
+            allowCode = SafetyCode.ADDED_INSTANCE_FIELDS_ALLOWED;
+        } else if (diff.hasAddedStaticFields()) {
+            allowCode = SafetyCode.ADDED_STATIC_FIELDS_ALLOWED;
+        } else {
+            allowCode = SafetyCode.ADDED_METHODS_ALLOWED;
+        }
+        return StructuralChangeDecision.allow(allowCode, "structural change allowed");
+    }
+
+    private static boolean isTailAppendEnum(ClassStructureDiff.ClassInfo oldInfo, ClassStructureDiff.ClassInfo newInfo) {
+        List<String> oldConstants = oldInfo.enumConstants();
+        List<String> newConstants = newInfo.enumConstants();
+        if (newConstants.size() <= oldConstants.size()) {
+            return false;
+        }
+        for (int i = 0; i < oldConstants.size(); i++) {
+            if (!oldConstants.get(i).equals(newConstants.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isRecord(ClassStructureDiff.ClassInfo info) {
+        return info != null && "java/lang/Record".equals(info.superName());
+    }
+
+    private static boolean schemaChanged(ClassStructureDiff.DiffResult diff) {
+        return !diff.addedFields().isEmpty() || !diff.removedFields().isEmpty() || !diff.changedFields().isEmpty()
+                || !diff.addedMethods().isEmpty() || !diff.removedMethods().isEmpty() || !diff.changedMethods().isEmpty();
+    }
+
+    private static boolean hasRemovedInstanceFields(ClassStructureDiff.DiffResult diff) {
+        return diff.removedFields().stream().anyMatch(f -> !f.isStatic());
+    }
+
+    private static ClassStructureDiff.FieldInfo findField(ClassStructureDiff.ClassInfo info, String name) {
+        if (info == null) {
             return null;
         }
-        for (int i = 1; i < classes.size(); i++) {
-            AnonymousClassDriftResolver.ClassStructure other =
-                    AnonymousClassDriftResolver.snapshot(classes.get(i));
-            if (other == null || !structure.equals(other)) {
-                return null;
-            }
-        }
-        return structure;
-    }
-
-    private String findExternalReader(String className, MemberDiff diff) {
-        String targetInternal = className.replace('.', '/');
-        for (Class<?> loaded : allLoaded) {
-            if (loaded == null) {
-                continue;
-            }
-            String loadedName;
-            try {
-                loadedName = loaded.getName();
-            } catch (Throwable t) {
-                continue;
-            }
-            if (isBatchRelated(loadedName)) {
-                continue;
-            }
-            ReferenceIndex index = referenceIndex(loaded);
-            if (index == null) {
-                continue;
-            }
-            for (MemberKey field : diff.deletedFields) {
-                if (index.fieldRefs.contains(refKey(targetInternal, field.name, field.desc))) {
-                    return loadedName;
-                }
-            }
-            for (MemberKey method : diff.deletedMethods) {
-                if (index.methodRefs.contains(refKey(targetInternal, method.name, method.desc))) {
-                    return loadedName;
-                }
+        for (ClassStructureDiff.FieldInfo field : info.fields()) {
+            if (field.name().equals(name)) {
+                return field;
             }
         }
         return null;
     }
 
-    private boolean isBatchRelated(String className) {
-        if (excludedExact.contains(className)) {
-            return true;
+    private boolean hasLoadedSubclass(String className, ClassStructureDiff.ClassInfo oldInfo, Class<?>[] loaded) {
+        Class<?> oldClass = findLoadedClass(className);
+        if (oldClass == null) {
+            return false;
         }
-        String host = AnonymousClassDriftResolver.hostNameOf(className);
-        return host != null && relatedHosts.contains(host);
-    }
-
-    private ReferenceIndex referenceIndex(Class<?> cls) {
-        if (referenceCache.containsKey(cls)) {
-            return referenceCache.get(cls);
-        }
-        ReferenceIndex index = ReferenceIndex.EMPTY;
-        try {
-            byte[] bytes = readLoadedClassBytes(cls);
-            if (bytes != null) {
-                index = ReferenceIndex.scan(bytes);
+        for (Class<?> cls : loaded) {
+            if (cls == null || cls == oldClass) {
+                continue;
             }
-        } catch (Throwable t) {
-            HotReloadLog.debug("cannot scan references of loaded class " + safeName(cls) + ": " + t);
+            try {
+                if (cls.isPrimitive() || cls.isArray() || cls.getName().equals(className)) {
+                    continue;
+                }
+                if (oldClass.isAssignableFrom(cls)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                // 忽略个别类反射异常
+            }
         }
-        referenceCache.put(cls, index);
-        return index;
+        return false;
     }
 
-    private static byte[] readLoadedClassBytes(Class<?> cls) {
+    private Class<?> findLoadedClass(String className) {
+        for (Class<?> cls : allLoaded) {
+            if (cls != null && cls.getName().equals(className)) {
+                return cls;
+            }
+        }
+        return null;
+    }
+
+    /** 懒加载偏移绑定索引（仅当偏移安全门启用且首次需要时扫描一次）。 */
+    private OffsetBindingIndex offsetIndex(Class<?>[] loaded) {
+        if (offsetIndex == null) {
+            offsetIndex = OffsetScanner.scan(loaded == null ? allLoaded : loaded, loadedBytes);
+        }
+        return offsetIndex;
+    }
+
+    private SafetyCode pickDeletionCode(RemovedMemberReaders.Analysis removal, String internal) {
+        if (!removal.abstractMissing().getOrDefault(internal, List.of()).isEmpty()) {
+            return SafetyCode.DELETED_MEMBER_ABSTRACT_MISSING;
+        }
+        if (!removal.dispatchShifted().getOrDefault(internal, List.of()).isEmpty()) {
+            return SafetyCode.DELETED_MEMBER_DISPATCH_SHIFTED;
+        }
+        if (!removal.incompatibleAccess().getOrDefault(internal, List.of()).isEmpty()) {
+            return SafetyCode.DELETED_MEMBER_INCOMPATIBLE_ACCESS;
+        }
+        return SafetyCode.DELETED_MEMBER_READERS;
+    }
+
+    private static String describeEvidence(List<RemovedMemberReaders.ReaderRef> evidence) {
+        if (evidence == null || evidence.isEmpty()) {
+            return "unknown";
+        }
+        List<String> parts = new ArrayList<>();
+        for (int i = 0; i < Math.min(3, evidence.size()); i++) {
+            parts.add(evidence.get(i).toString());
+        }
+        if (evidence.size() > 3) {
+            parts.add("等 " + evidence.size() + " 个");
+        }
+        return String.join("; ", parts);
+    }
+
+    private void logSkipped(String className, SafetyCode code, String reason) {
+        String line = "[HOTRELOAD-SKIPPED] " + className + ": " + code + ": " + reason;
+        boolean stuck = stuckCache.containsKey(className + ":" + code);
+        if (stuck) {
+            HotReloadLog.warn(line + " [LAYOUT-STUCK]");
+        } else {
+            stuckCache.put(className + ":" + code, StructuralChangeDecision.allow(code, reason));
+            HotReloadLog.warn(line);
+        }
+    }
+
+    private StructuralChangeDecision rejectWithStuck(String className, SafetyCode code, String reason) {
+        logSkipped(className, code, reason);
+        return StructuralChangeDecision.reject(code, reason);
+    }
+
+    // ------------------------------------------------------------------
+    // 旧类 ClassInfo 构建（优先读旧字节，退化为反射）
+    // ------------------------------------------------------------------
+
+    private ClassStructureDiff.ClassInfo oldClassInfoFor(String className, Map<String, ClassStructureDiff.ClassInfo> preWorld) {
+        if (preWorld != null) {
+            ClassStructureDiff.ClassInfo info = preWorld.get(className.replace('.', '/'));
+            if (info != null) {
+                return info;
+            }
+        }
+        Class<?> cls = findLoadedClass(className);
+        if (cls != null) {
+            // 优先从缓存读取真实旧字节（类加载时记录的原始字节）；watch 根类走 oldBytes，
+            // 生成类走全量 loadedBytesCache（见 ClassDigestRegistry.loadedBytesOf）
+            byte[] bytes = loadedBytesOf(cls);
+            if (bytes != null) {
+                return ClassStructureDiff.fromBytes(bytes);
+            }
+            // 缓存未命中：回退读 resource，但校验 resource 字节不是新字节（重编译后 resource 是新字节）
+            byte[] resourceBytes = readLoadedClassBytesStatic(cls);
+            if (resourceBytes != null && !isSameAsNewBytes(className, resourceBytes)) {
+                return ClassStructureDiff.fromBytes(resourceBytes);
+            }
+            // resource 字节与新字节相同（重编译已覆盖）或读不到：旧结构走反射快照兜底，
+            // 指令级读者扫描因无可靠旧字节会 fail-closed
+            return ClassStructureDiff.fromClass(cls);
+        }
+        return null;
+    }
+
+    private Map<String, byte[]> readAllLoadedBytes(Class<?>[] loaded) {
+        Map<String, byte[]> bytesByName = new HashMap<>();
+        if (loaded == null) {
+            return bytesByName;
+        }
+        for (Class<?> cls : loaded) {
+            if (isIgnoredFromAppWorld(cls)) {
+                continue;
+            }
+            String internalName = cls.getName().replace('.', '/');
+            // 优先从缓存读取真实旧字节；缓存未命中回退 resource，但排除与新字节相同的（重编译后新字节）
+            byte[] bytes = loadedBytesOf(cls);
+            if (bytes == null) {
+                bytes = readLoadedClassBytesStatic(cls);
+                if (bytes != null && isSameAsNewBytes(cls.getName(), bytes)) {
+                    bytes = null; // resource 是新字节，不能当旧字节
+                }
+            }
+            if (bytes != null) {
+                bytesByName.put(internalName, bytes);
+            }
+        }
+        return bytesByName;
+    }
+
+    private byte[] readLoadedClassBytes(Class<?> cls) {
+        // 优先从缓存读取真实旧字节；缓存未命中回退 resource（排除新字节）
+        byte[] bytes = loadedBytesOf(cls);
+        if (bytes != null) {
+            return bytes;
+        }
+        byte[] resource = readLoadedClassBytesStatic(cls);
+        return (resource != null && !isSameAsNewBytes(cls.getName(), resource)) ? resource : null;
+    }
+
+    /**
+     * 判断 resource 字节是否与新字节相同（重编译后 resource 是新字节，不能当旧字节）。
+     * 比对 SHA-256 摘要：新字节由引擎传入 finalBytes，这里按类名查 finalBytes 摘要。
+     */
+    private boolean isSameAsNewBytes(String className, byte[] resourceBytes) {
+        if (newBytesByClass == null) {
+            return false; // 尚未设置新字节（如构造期扫描），不排除
+        }
+        byte[] newBytes = newBytesByClass.get(className);
+        if (newBytes == null || newBytes.length != resourceBytes.length) {
+            return false;
+        }
+        // 快速长度+逐字节比对（避免引入摘要依赖）
+        for (int i = 0; i < resourceBytes.length; i++) {
+            if (resourceBytes[i] != newBytes[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 从缓存读取类加载时的原始字节（真实旧字节）；优先 oldBytes（重定义后语义正确），回退全量非 JDK 缓存。 */
+    private byte[] loadedBytesOf(Class<?> cls) {
+        return digestRegistry == null ? null : digestRegistry.loadedBytesOf(cls);
+    }
+
+    private static byte[] readLoadedClassBytesStatic(Class<?> cls) {
         ClassLoader loader = cls.getClassLoader();
         if (loader == null) {
             return null;
@@ -238,7 +559,6 @@ final class StructuralChangeSafetyGate {
             }
             return in.readAllBytes();
         } catch (Throwable t) {
-            // 忽略 ClassCircularityError、IOException、SecurityException 等
             return null;
         }
     }
@@ -249,272 +569,59 @@ final class StructuralChangeSafetyGate {
                 || name.startsWith("com.sun.");
     }
 
-    private String findLoadedSubclass(Class<?> targetClass, String targetName) {
-        for (Class<?> loaded : allLoaded) {
-            if (loaded == null || loaded == targetClass) {
-                continue;
+    /**
+     * 不进入应用类型世界（preWorld / 加载字节缓存）的类：基本类型/数组、JDK 平台类、
+     * bootstrap 加载的类，以及 HotReload agent 自身与被 shade 的依赖（ASM / ByteBuddy）。
+     * 这些类没有应用类文件资源可读，混入读者扫描会因 UNREADABLE_BYTES 触发全局 fail-closed，
+     * 导致任何删除成员都被误拒。
+     */
+    private static boolean isIgnoredFromAppWorld(Class<?> cls) {
+        if (cls == null || cls.isPrimitive() || cls.isArray() || cls.getClassLoader() == null) {
+            return true;
+        }
+        String name = cls.getName();
+        if (isStandardLibraryClass(name)) {
+            return true;
+        }
+        return name.startsWith("lab.watt.hotreload.core.")
+                || name.startsWith("lab.watt.hotreload.agent.")
+                || name.startsWith("lab.watt.hotreload.api.")
+                || name.startsWith("lab.watt.hotreload.plugin.")
+                || name.startsWith("lab.watt.hotreload.dev.")
+                || name.startsWith("net.bytebuddy.")
+                || name.startsWith("org.objectweb.asm.");
+    }
+
+    private static final class ClassStructureDiffMap {
+        private ClassStructureDiffMap() {
+        }
+
+        static Map<String, ClassStructureDiff.ClassInfo> buildPreWorld(Class<?>[] allLoaded,
+                                                                       Map<String, byte[]> loadedBytes) {
+            Map<String, ClassStructureDiff.ClassInfo> world = new HashMap<>();
+            if (allLoaded == null) {
+                return world;
             }
-            try {
-                if (loaded.isPrimitive() || loaded.isArray() || loaded.getName().equals(targetName)) {
+            for (Class<?> cls : allLoaded) {
+                if (isIgnoredFromAppWorld(cls)) {
                     continue;
                 }
-                if (targetClass.isAssignableFrom(loaded)) {
-                    return loaded.getName();
+                String internal = cls.getName().replace('.', '/');
+                if (world.containsKey(internal)) {
+                    continue;
                 }
-            } catch (Throwable ignored) {
-                // 忽略个别类反射异常
-            }
-        }
-        return null;
-    }
-
-    private static boolean isAnonymousOrSynthetic(String className, Class<?> oldClass, byte[] newBytes) {
-        if (AnonymousClassDriftResolver.isAnonymousLike(className)) {
-            return true;
-        }
-        try {
-            if (oldClass.isAnonymousClass() || oldClass.isSynthetic()) {
-                return true;
-            }
-        } catch (Throwable ignored) {
-            // ignore
-        }
-        try {
-            int access = new ClassReader(newBytes).getAccess();
-            return (access & Opcodes.ACC_SYNTHETIC) != 0;
-        } catch (Throwable t) {
-            return true;
-        }
-    }
-
-    private static String describeDeleted(MemberDiff diff) {
-        List<String> parts = new ArrayList<>();
-        for (MemberKey field : diff.deletedFields) {
-            parts.add("字段 " + field.name + ":" + field.desc);
-        }
-        for (MemberKey method : diff.deletedMethods) {
-            parts.add("方法 " + method.name + method.desc);
-        }
-        if (parts.size() > 4) {
-            return String.join(", ", parts.subList(0, 4)) + " 等 " + parts.size() + " 个";
-        }
-        return String.join(", ", parts);
-    }
-
-    private static String safeName(Class<?> cls) {
-        try {
-            return cls.getName();
-        } catch (Throwable t) {
-            return String.valueOf(cls);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // 成员 key 解析
-    // ------------------------------------------------------------------
-
-    private static final class MemberKey {
-        private final String name;
-        private final String desc;
-
-        private MemberKey(String name, String desc) {
-            this.name = name;
-            this.desc = desc;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (this == other) {
-                return true;
-            }
-            if (!(other instanceof MemberKey that)) {
-                return false;
-            }
-            return name.equals(that.name) && desc.equals(that.desc);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * name.hashCode() + desc.hashCode();
-        }
-    }
-
-    private static final class MemberDiff {
-        private final Set<MemberKey> deletedFields = new LinkedHashSet<>();
-        private final Set<MemberKey> deletedMethods = new LinkedHashSet<>();
-        private final Set<String> oldInstanceFields = new HashSet<>();
-        private final Set<String> newInstanceFields = new HashSet<>();
-
-        static MemberDiff between(AnonymousClassDriftResolver.ClassStructure oldStructure,
-                                  AnonymousClassDriftResolver.ClassStructure newStructure) {
-            MemberDiff diff = new MemberDiff();
-            Map<MemberKey, Boolean> oldFields = new LinkedHashMap<>();
-            Map<MemberKey, Boolean> newFields = new LinkedHashMap<>();
-            for (String entry : oldStructure.fields()) {
-                FieldInfo info = parseField(entry);
+                byte[] bytes = loadedBytes.get(internal);
+                ClassStructureDiff.ClassInfo info = bytes == null
+                        ? ClassStructureDiff.fromClass(cls)
+                        : ClassStructureDiff.fromBytes(bytes);
+                if (info == null) {
+                    info = ClassStructureDiff.fromClass(cls);
+                }
                 if (info != null) {
-                    oldFields.put(new MemberKey(info.name(), info.desc()), info.isStatic());
-                    if (!info.isStatic()) {
-                        diff.oldInstanceFields.add(info.name() + ":" + info.desc());
-                    }
+                    world.put(internal, info);
                 }
             }
-            for (String entry : newStructure.fields()) {
-                FieldInfo info = parseField(entry);
-                if (info != null) {
-                    newFields.put(new MemberKey(info.name(), info.desc()), info.isStatic());
-                    if (!info.isStatic()) {
-                        diff.newInstanceFields.add(info.name() + ":" + info.desc());
-                    }
-                }
-            }
-            for (MemberKey key : oldFields.keySet()) {
-                if (!newFields.containsKey(key)) {
-                    diff.deletedFields.add(key);
-                }
-            }
-
-            Map<MemberKey, Boolean> oldMethods = new LinkedHashMap<>();
-            Map<MemberKey, Boolean> newMethods = new LinkedHashMap<>();
-            for (String entry : oldStructure.methods()) {
-                MethodInfo info = parseMethod(entry);
-                if (info != null) {
-                    oldMethods.put(new MemberKey(info.name(), info.desc()), info.isStatic());
-                }
-            }
-            for (String entry : newStructure.methods()) {
-                MethodInfo info = parseMethod(entry);
-                if (info != null) {
-                    newMethods.put(new MemberKey(info.name(), info.desc()), info.isStatic());
-                }
-            }
-            for (MemberKey key : oldMethods.keySet()) {
-                if (!newMethods.containsKey(key)) {
-                    diff.deletedMethods.add(key);
-                }
-            }
-            return diff;
-        }
-    }
-
-    private record FieldInfo(String name, String desc, boolean isStatic) {
-    }
-
-    private record MethodInfo(String name, String desc, boolean isStatic) {
-    }
-
-    private static FieldInfo parseField(String entry) {
-        if (entry == null) {
-            return null;
-        }
-        boolean isStatic = entry.endsWith(":static");
-        String raw = isStatic ? entry.substring(0, entry.length() - ":static".length()) : entry;
-        int colon = raw.indexOf(':');
-        if (colon <= 0 || colon == raw.length() - 1) {
-            return null;
-        }
-        return new FieldInfo(raw.substring(0, colon), raw.substring(colon + 1), isStatic);
-    }
-
-    private static MethodInfo parseMethod(String entry) {
-        if (entry == null) {
-            return null;
-        }
-        boolean isStatic = entry.endsWith(":static");
-        String raw = isStatic ? entry.substring(0, entry.length() - ":static".length()) : entry;
-        int paren = raw.indexOf('(');
-        if (paren <= 0) {
-            return null;
-        }
-        return new MethodInfo(raw.substring(0, paren), raw.substring(paren), isStatic);
-    }
-
-    // ------------------------------------------------------------------
-    // 外部类引用的常量池/指令扫描
-    // ------------------------------------------------------------------
-
-    private static String refKey(String owner, String name, String desc) {
-        return owner + '\0' + name + '\0' + desc;
-    }
-
-    private static final class ReferenceIndex {
-        private static final ReferenceIndex EMPTY = new ReferenceIndex(Set.of(), Set.of());
-
-        private final Set<String> fieldRefs;
-        private final Set<String> methodRefs;
-
-        private ReferenceIndex(Set<String> fieldRefs, Set<String> methodRefs) {
-            this.fieldRefs = fieldRefs;
-            this.methodRefs = methodRefs;
-        }
-
-        static ReferenceIndex scan(byte[] bytes) {
-            Set<String> fields = new HashSet<>();
-            Set<String> methods = new HashSet<>();
-            ClassReader reader = new ClassReader(bytes);
-            reader.accept(new ClassVisitor(Opcodes.ASM9) {
-                @Override
-                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
-                                                 String[] exceptions) {
-                    return new MethodVisitor(Opcodes.ASM9) {
-                        @Override
-                        public void visitFieldInsn(int opcode, String owner, String fieldName, String fieldDesc) {
-                            fields.add(refKey(owner, fieldName, fieldDesc));
-                        }
-
-                        @Override
-                        public void visitMethodInsn(int opcode, String owner, String methodName, String methodDesc,
-                                                    boolean isInterface) {
-                            methods.add(refKey(owner, methodName, methodDesc));
-                        }
-
-                        @Override
-                        public void visitInvokeDynamicInsn(String indyName, String indyDesc, Handle bsm,
-                                                           Object... bsmArgs) {
-                            inspectHandle(bsm, fields, methods);
-                            if (bsmArgs != null) {
-                                for (Object arg : bsmArgs) {
-                                    inspectConstant(arg, fields, methods);
-                                }
-                            }
-                        }
-
-                        @Override
-                        public void visitLdcInsn(Object value) {
-                            inspectConstant(value, fields, methods);
-                        }
-                    };
-                }
-            }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-            return new ReferenceIndex(fields, methods);
-        }
-
-        private static void inspectConstant(Object value, Set<String> fields, Set<String> methods) {
-            if (value instanceof Handle handle) {
-                inspectHandle(handle, fields, methods);
-            } else if (value instanceof ConstantDynamic dynamic) {
-                inspectHandle(dynamic.getBootstrapMethod(), fields, methods);
-                for (int i = 0; i < dynamic.getBootstrapMethodArgumentCount(); i++) {
-                    inspectConstant(dynamic.getBootstrapMethodArgument(i), fields, methods);
-                }
-            }
-        }
-
-        private static void inspectHandle(Handle handle, Set<String> fields, Set<String> methods) {
-            if (handle == null) {
-                return;
-            }
-            switch (handle.getTag()) {
-                case Opcodes.H_GETFIELD:
-                case Opcodes.H_GETSTATIC:
-                case Opcodes.H_PUTFIELD:
-                case Opcodes.H_PUTSTATIC:
-                    fields.add(refKey(handle.getOwner(), handle.getName(), handle.getDesc()));
-                    break;
-                default:
-                    methods.add(refKey(handle.getOwner(), handle.getName(), handle.getDesc()));
-                    break;
-            }
+            return world;
         }
     }
 }

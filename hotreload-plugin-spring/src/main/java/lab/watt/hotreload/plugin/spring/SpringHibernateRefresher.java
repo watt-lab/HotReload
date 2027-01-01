@@ -1,11 +1,14 @@
 package lab.watt.hotreload.plugin.spring;
 
+import lab.watt.hotreload.api.RestartRequestBus;
 import lab.watt.hotreload.core.HotReloadLog;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ConfigurableApplicationContext;
 
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -16,6 +19,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.WeakHashMap;
 
 /**
  * Hibernate / JPA 实体映射热更新器（包内私有）。
@@ -46,9 +51,9 @@ import java.util.Set;
  *
  * <p><b>能力边界（重要）：</b>完整的实体结构变更（增删列/改 @Column/@Table/关联映射、改实体继承等）会让
  * Hibernate 已构建的 metamodel（{@code EntityPersister}、属性映射、SQL 生成、命名查询等）过期，这部分不会随
- * 本类热更新，<b>仍需重启应用</b>（或走 Fast Restart）；本类只清理 Hibernate 的二级缓存与查询解释/计划缓存，
- * 用于保证类重定义后缓存里不残留旧的查询结果/执行计划，并保持应用稳定。修改实体方法体（getter/setter/业务方法）
- * 由 JVM 类重定义直接生效，不受影响。</p>
+ * 本类热更新；上下文刷新时记录实体映射指纹，实体结构/映射变更会通过 {@code RestartRequestBus} 自动请求
+ * Fast Restart，避免半坏状态。本类同时清理 Hibernate 的二级缓存与查询解释/计划缓存，保证普通类重定义后
+ * 缓存里不残留旧的查询结果/执行计划。修改实体方法体（getter/setter/业务方法）由 JVM 类重定义直接生效，不受影响。</p>
  *
  * <p>Hibernate 属于可选依赖：主代码不引用其任何类型，全部通过类存在守卫 + 反射访问；Hibernate 不在 classpath、
  * 无可用的 SessionFactory/EMF Bean、非实体类、空/null 输入均安全跳过并记录 debug 日志；单个 Bean/工厂的异常
@@ -60,6 +65,19 @@ final class SpringHibernateRefresher {
     private static final String HIBERNATE_CACHE_IMPLEMENTOR = "org.hibernate.cache.spi.CacheImplementor";
     private static final String HIBERNATE_CACHE = "org.hibernate.Cache";
     private static final String JAKARTA_ENTITY_MANAGER_FACTORY = "jakarta.persistence.EntityManagerFactory";
+
+    /** 启动/上下文刷新时记录的 JPA 实体映射指纹（弱引用 Class 键），用于检测结构/映射变更。 */
+    private static final Map<Class<?>, String> MAPPING_FINGERPRINTS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static final Set<String> TRANSIENT_ANNOTATIONS = Set.of(
+            "jakarta.persistence.Transient",
+            "javax.persistence.Transient",
+            "org.springframework.data.annotation.Transient");
+
+    private static final List<String> MAPPING_ANNOTATION_PREFIXES = List.of(
+            "jakarta.persistence.", "javax.persistence.", "org.hibernate.",
+            "jakarta.validation.", "javax.validation.");
 
     private static final Set<String> JPA_ENTITY_ANNOTATIONS = Set.of(
             "jakarta.persistence.Entity",
@@ -98,9 +116,8 @@ final class SpringHibernateRefresher {
     }
 
     /**
-     * 类重定义后，对 JPA 实体相关类清理活跃 Spring 上下文中 Hibernate SessionFactory 的缓存。
-     *
-     * <p>完整实体映射（增删列/改映射）变更仍需重启，本方法只做缓存清理并保持应用稳定。</p>
+     * 类重定义后，对 JPA 实体相关类清理活跃 Spring 上下文中 Hibernate SessionFactory 的缓存；
+     * 检测到实体结构/映射指纹变化时自动请求 Fast Restart。
      */
     static void refreshForClasses(Collection<Class<?>> classes) {
         if (classes == null || classes.isEmpty()) {
@@ -126,6 +143,23 @@ final class SpringHibernateRefresher {
                     + "skip Hibernate refresh");
             return;
         }
+        List<Class<?>> mappingDrifts = new ArrayList<>();
+        for (Class<?> cls : jpaClasses) {
+            String current = mappingFingerprint(cls);
+            String baseline = MAPPING_FINGERPRINTS.get(cls);
+            if (baseline == null) {
+                // 动态 attach 等场景没有启动基线：记录当前指纹，下次变更再判定
+                MAPPING_FINGERPRINTS.put(cls, current);
+            } else if (!baseline.equals(current)) {
+                MAPPING_FINGERPRINTS.put(cls, current);
+                mappingDrifts.add(cls);
+            }
+        }
+        if (!mappingDrifts.isEmpty()) {
+            String reason = "Hibernate/JPA entity structure or mapping changed: " + classNames(mappingDrifts);
+            HotReloadLog.warn("[spring] " + reason + " (Hibernate metamodel is stale), requesting Fast Restart");
+            RestartRequestBus.requestRestart(reason);
+        }
         List<ConfigurableApplicationContext> contexts = SpringContextRegistry.getActiveContexts();
         if (contexts.isEmpty()) {
             HotReloadLog.debug("[spring] no active Spring context, skip Hibernate refresh for "
@@ -140,6 +174,178 @@ final class SpringHibernateRefresher {
                         + SpringFieldSupport.safeName(context) + "': " + t, t);
             }
         }
+    }
+
+    /**
+     * 上下文刷新完成时记录所有 Hibernate 托管实体/MappedSuperclass/Embeddable 的映射指纹，
+     * 供后续类重定义检测结构/映射变化并触发 Fast Restart。
+     */
+    static void captureBaselines(ConfigurableApplicationContext context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            ConfigurableListableBeanFactory factory = context.getBeanFactory();
+            ClassLoader loader = resolveLoader(context, factory);
+            Class<?> sessionFactoryType = loadClass(HIBERNATE_SESSION_FACTORY, loader);
+            Class<?> emfType = loadClass(JAKARTA_ENTITY_MANAGER_FACTORY, loader);
+            if (sessionFactoryType == null && emfType == null) {
+                return;
+            }
+            List<Object> sessionFactories = resolveSessionFactories(factory, sessionFactoryType, emfType, loader);
+            if (sessionFactories.isEmpty()) {
+                // 懒加载 EMF（如 spring.jpa.bootstrap-mode=lazy）：基线捕获时主动取一次，避免漏记基线
+                sessionFactories = resolveSessionFactoriesEager(factory, sessionFactoryType, emfType, loader);
+            }
+            for (Object sessionFactory : sessionFactories) {
+                Object metamodel = invokePublicNoArg(sessionFactory, "getMetamodel");
+                if (metamodel == null) {
+                    continue;
+                }
+                for (Class<?> managed : metamodelManagedClasses(metamodel)) {
+                    MAPPING_FINGERPRINTS.put(managed, mappingFingerprint(managed));
+                }
+            }
+        } catch (Throwable t) {
+            HotReloadLog.debug("[spring] cannot capture Hibernate entity baselines: " + t);
+        }
+    }
+
+    private static List<Object> resolveSessionFactoriesEager(ConfigurableListableBeanFactory factory,
+                                                             Class<?> sessionFactoryType,
+                                                             Class<?> emfType,
+                                                             ClassLoader loader) {
+        List<Object> result = new ArrayList<>();
+        Set<String> candidateBeanNames = new LinkedHashSet<>();
+        addBeanNamesForType(factory, sessionFactoryType, candidateBeanNames);
+        addBeanNamesForType(factory, emfType, candidateBeanNames);
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (String beanName : candidateBeanNames) {
+            try {
+                Object bean = factory.getBean(beanName);
+                addUnwrappedSessionFactory(bean, sessionFactoryType, emfType, loader, seen, result);
+            } catch (Throwable t) {
+                HotReloadLog.debug("[spring] cannot eagerly resolve Hibernate bean '" + beanName
+                        + "' for baseline capture: " + t);
+            }
+        }
+        return result;
+    }
+
+    private static List<Class<?>> metamodelManagedClasses(Object metamodel) {
+        List<Class<?>> result = new ArrayList<>();
+        Object managedTypes = invokePublicNoArg(metamodel, "getManagedTypes");
+        if (managedTypes == null) {
+            managedTypes = invokePublicNoArg(metamodel, "getEntities");
+        }
+        if (!(managedTypes instanceof Iterable<?> iterable)) {
+            return result;
+        }
+        for (Object type : iterable) {
+            if (type == null) {
+                continue;
+            }
+            Object javaType = invokePublicNoArg(type, "getJavaType");
+            if (javaType instanceof Class<?> cls) {
+                result.add(cls);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * JPA 实体映射指纹：类层级、类/字段/带注解方法签名与运行时注解（忽略方法体、静态/合成/transient 字段）。
+     */
+    static String mappingFingerprint(Class<?> type) {
+        if (type == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        List<Class<?>> hierarchy = new ArrayList<>();
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            hierarchy.add(0, current);
+        }
+        for (Class<?> current : hierarchy) {
+            out.append("C|").append(current.getName()).append('|')
+                    .append(current.getSuperclass() == null ? "" : current.getSuperclass().getName()).append('|');
+            TreeSet<String> interfaces = new TreeSet<>();
+            for (Class<?> iface : current.getInterfaces()) {
+                interfaces.add(iface.getName());
+            }
+            out.append(String.join(",", interfaces)).append('\n');
+            out.append("CA|").append(annotationSignature(current.getDeclaredAnnotations())).append('\n');
+            TreeSet<String> fields = new TreeSet<>();
+            for (Field field : current.getDeclaredFields()) {
+                if (field.isSynthetic() || Modifier.isStatic(field.getModifiers())
+                        || Modifier.isTransient(field.getModifiers()) || isTransientAnnotated(field.getDeclaredAnnotations())) {
+                    continue;
+                }
+                fields.add(field.getName() + ":" + field.getType().getName()
+                        + ":" + annotationSignature(field.getDeclaredAnnotations()));
+            }
+            for (String field : fields) {
+                out.append("F|").append(field).append('\n');
+            }
+            TreeSet<String> methods = new TreeSet<>();
+            for (Method method : current.getDeclaredMethods()) {
+                if (method.isSynthetic() || method.isBridge() || Modifier.isStatic(method.getModifiers())) {
+                    continue;
+                }
+                String annotations = annotationSignature(method.getDeclaredAnnotations());
+                if (annotations.isEmpty()) {
+                    continue;
+                }
+                methods.add(method.getName() + ":" + method.getReturnType().getName()
+                        + ":" + annotationSignature(method.getParameterAnnotations())
+                        + ":" + annotations);
+            }
+            for (String method : methods) {
+                out.append("M|").append(method).append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    private static boolean isTransientAnnotated(Annotation[] annotations) {
+        for (Annotation annotation : annotations) {
+            if (annotation != null && TRANSIENT_ANNOTATIONS.contains(annotation.annotationType().getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String annotationSignature(Annotation[] annotations) {
+        TreeSet<String> values = new TreeSet<>();
+        if (annotations != null) {
+            for (Annotation annotation : annotations) {
+                if (annotation == null) {
+                    continue;
+                }
+                String name = annotation.annotationType().getName();
+                boolean mapping = false;
+                for (String prefix : MAPPING_ANNOTATION_PREFIXES) {
+                    if (name.startsWith(prefix)) {
+                        mapping = true;
+                        break;
+                    }
+                }
+                if (mapping) {
+                    values.add(String.valueOf(annotation));
+                }
+            }
+        }
+        return String.join(",", values);
+    }
+
+    private static String annotationSignature(Annotation[][] parameterAnnotations) {
+        TreeSet<String> values = new TreeSet<>();
+        if (parameterAnnotations != null) {
+            for (Annotation[] annotations : parameterAnnotations) {
+                values.add(annotationSignature(annotations));
+            }
+        }
+        return String.join(";", values);
     }
 
     private static void refreshContext(ConfigurableApplicationContext context, List<Class<?>> jpaClasses) {
@@ -372,7 +578,7 @@ final class SpringHibernateRefresher {
             HotReloadLog.info("[spring] Hibernate cache cleanup applied for JPA class(es) " + classNames(jpaClasses)
                     + ": cacheEvictInvoked=" + cacheEvictInvoked
                     + ", queryCacheEntriesCleared=" + queryEntriesCleared
-                    + " (full entity mapping changes still require restart)");
+                    + " (entity structure/mapping changes trigger Fast Restart)");
         } else {
             HotReloadLog.debug("[spring] Hibernate cache cleanup found nothing to clear for "
                     + classNames(jpaClasses));

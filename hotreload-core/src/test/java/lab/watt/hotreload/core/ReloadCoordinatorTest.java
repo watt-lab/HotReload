@@ -111,6 +111,41 @@ class ReloadCoordinatorTest {
                 outcomes);
     }
 
+    @Test
+    void awaitReloadCompleteReturnsFalseBeforeAnyFlush() throws Exception {
+        Path root = Files.createDirectories(tempDir.resolve("classes"));
+        Path statusFile = tempDir.resolve("status.properties");
+        ReloadCoordinator coordinator = newCoordinator(root, null, statusFile, 4000L);
+        try {
+            ReloadCoordinator.AwaitResult result = coordinator.awaitReloadComplete(0, 100);
+            assertEquals(false, result.completed());
+            assertEquals(0L, result.generation());
+        } finally {
+            coordinator.close();
+            clearProperties();
+        }
+    }
+
+    @Test
+    void awaitReloadCompleteWaitsForFlushCompletion() throws Exception {
+        Path root = Files.createDirectories(tempDir.resolve("classes"));
+        Path resource = root.resolve("app.yml");
+        Files.writeString(resource, "a=1", StandardCharsets.UTF_8);
+        Path statusFile = tempDir.resolve("status.properties");
+        // 不使用 build marker（立即 flush 会与 await 产生竞态），用普通防抖保证 await 先于 flush 到达
+        ReloadCoordinator coordinator = newCoordinator(root, null, statusFile, 4000L);
+        try {
+            coordinator.onFileChange(new FileChange(resource, root, FileChangeKind.MODIFY));
+            ReloadCoordinator.AwaitResult result = coordinator.awaitReloadComplete(0, 6000);
+            assertEquals(true, result.completed());
+            assertTrue(result.generation() > 0);
+            assertEquals(0, result.summary().failed(), "资源变更不应产生失败");
+        } finally {
+            coordinator.close();
+            clearProperties();
+        }
+    }
+
     private ReloadCoordinator newCoordinator(Path root, Path marker, Path statusFile, long debounce) {
         System.setProperty("hotreload.watch", root.toString());
         System.setProperty("hotreload.debounce", String.valueOf(debounce));

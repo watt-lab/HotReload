@@ -36,6 +36,11 @@ public final class HotReloadConfig {
     private static final String KEY_BUILD_MARKER = "hotreload.build-marker";
     private static final String KEY_DEPS_DIR = "hotreload.deps-dir";
     private static final String KEY_DISABLED_PLUGINS = "hotreload.disabled-plugins";
+    private static final String KEY_STALL_TIMEOUT = "hotreload.stall-timeout-ms";
+    private static final String KEY_PERF_LOG = "hotreload.perf-log";
+    private static final String KEY_SLOW_PLUGIN_MS = "hotreload.slow-plugin-ms";
+    private static final String KEY_EXTRA_CLASSPATH = "hotreload.extra-classpath";
+    private static final String KEY_WATCH_RESOURCES = "hotreload.watch-resources";
 
     private final Properties properties;
 
@@ -134,6 +139,9 @@ public final class HotReloadConfig {
         }
         try {
             int port = Integer.parseInt(raw);
+            if (port == 0) {
+                return 0;
+            }
             if (port > 0 && port <= 65535) {
                 return port;
             }
@@ -246,6 +254,77 @@ public final class HotReloadConfig {
             }
         }
         return names.isEmpty() ? Set.of() : Collections.unmodifiableSet(names);
+    }
+
+    /**
+     * 单次重载超过该毫秒数仍未结束时，卡顿 watchdog 输出一次全线程栈（默认 15000，
+     * 0 表示关闭 watchdog）。仅诊断，不中断重载。
+     */
+    public long stallTimeoutMs() {
+        long fallback = 15000L;
+        String raw = properties.getProperty(KEY_STALL_TIMEOUT, "15000").trim();
+        try {
+            long parsed = Long.parseLong(raw);
+            return parsed > 0 ? parsed : 0L;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * 是否输出详细分阶段耗时（hotreload.perf-log=true）；默认 false，仅输出 INFO 摘要。
+     */
+    public boolean perfLog() {
+        return Boolean.parseBoolean(properties.getProperty(KEY_PERF_LOG, "false").trim());
+    }
+
+    /**
+     * 单个插件刷新耗时超过该毫秒数时输出 WARN（hotreload.slow-plugin-ms，默认 500，0 表示不判定）。
+     */
+    public long slowPluginThresholdMs() {
+        long fallback = 500L;
+        String raw = properties.getProperty(KEY_SLOW_PLUGIN_MS, "500").trim();
+        try {
+            long parsed = Long.parseLong(raw);
+            return parsed >= 0 ? parsed : 0L;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * 类路径覆盖目录（hotreload.extra-classpath，逗号或分号分隔）：已加载类来自 jar/fat-jar
+     * BOOT-INF/lib/原始 classpath 时，覆盖目录存在同名 .class 则优先使用覆盖目录字节进行重定义、
+     * 安全门与未变摘要判断；覆盖目录同时纳入监听并触发重载。相对路径基于启动目录解析。
+     */
+    public List<Path> extraClasspath() {
+        return parsePathList(properties.getProperty(KEY_EXTRA_CLASSPATH, ""));
+    }
+
+    /**
+     * 监听的外部资源目录（hotreload.watch-resources，逗号或分号分隔）：目录中资源文件变化触发
+     * 资源刷新流程（Thymeleaf/FreeMarker/静态资源/配置读取最新内容后触发现有刷新事件）。
+     * 相对路径基于启动目录解析。
+     */
+    public List<Path> watchResources() {
+        return parsePathList(properties.getProperty(KEY_WATCH_RESOURCES, ""));
+    }
+
+    /**
+     * 解析逗号/分号分隔的路径列表：逐项 trim，忽略空项，转绝对路径并规范化。
+     */
+    private static List<Path> parsePathList(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<Path> paths = new ArrayList<>();
+        for (String part : raw.split("[,;]")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                paths.add(Paths.get(trimmed).toAbsolutePath().normalize());
+            }
+        }
+        return paths;
     }
 
     /**

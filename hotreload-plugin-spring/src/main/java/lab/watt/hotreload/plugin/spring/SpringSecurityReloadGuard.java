@@ -3,6 +3,7 @@ package lab.watt.hotreload.plugin.spring;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -11,8 +12,12 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanExpressionContext;
+import org.springframework.beans.factory.config.BeanExpressionResolver;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.beans.factory.config.DependencyDescriptor;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
@@ -20,6 +25,7 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.beans.factory.support.DefaultSingletonBeanRegistry;
 import org.springframework.beans.factory.support.GenericBeanDefinition;
 import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.MethodParameter;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.AnnotationAwareOrderComparator;
@@ -143,22 +149,31 @@ final class SpringSecurityReloadGuard {
                 BeanDefinition definition = factory.getBeanDefinition(beanName);
                 String factoryBeanName = definition.getFactoryBeanName();
                 String factoryMethodName = definition.getFactoryMethodName();
-                if (factoryBeanName == null || factoryMethodName == null) {
+                if (factoryMethodName == null) {
                     HotReloadLog.warn("[spring] unsupported security chain definition '" + beanName + "'; restart required");
                     return false;
                 }
-                Object configBean = factory.getBean(factoryBeanName);
-                if (configBean == null) return false;
-                Class<?> configUserClass = ClassUtils.getUserClass(configBean.getClass());
+                Object configBean = null;
+                Class<?> configUserClass = configClass;
+                boolean proxied = false;
+                if (factoryBeanName != null) {
+                    configBean = factory.getBean(factoryBeanName);
+                    if (configBean == null) return false;
+                    configUserClass = ClassUtils.getUserClass(configBean.getClass());
+                    proxied = configBean.getClass() != configUserClass
+                            && Enhancer.isEnhanced(configBean.getClass());
+                }
                 Method method = findMethod(configUserClass, factoryMethodName);
+                if (method == null && factoryBeanName == null) {
+                    // 静态 @Bean：BeanDefinition 可能不带 factoryBeanName，回退查找声明该静态方法的配置类
+                    method = findStaticChainMethod(factory, configClass, factoryMethodName, chainType);
+                }
                 if (method == null || !chainType.isAssignableFrom(method.getReturnType())) {
                     HotReloadLog.warn("[spring] unsupported security chain factory '" + beanName + "'; restart required");
                     return false;
                 }
-                Object[] args = resolveArguments(factory, factoryBeanName, method);
+                Object[] args = resolveArguments(context, factory, factoryBeanName == null ? configName : factoryBeanName, method);
                 if (args == null) return false;
-                boolean proxied = configBean.getClass() != configUserClass
-                        && Enhancer.isEnhanced(configBean.getClass());
                 plans.add(new ChainPlan(beanName, configBean, method, args, proxied));
             }
 
@@ -236,8 +251,18 @@ final class SpringSecurityReloadGuard {
         for (String name : factory.getBeanDefinitionNames()) {
             try {
                 BeanDefinition definition = factory.getBeanDefinition(name);
-                if (!configName.equals(definition.getFactoryBeanName())
-                        || definition.getFactoryMethodName() == null) continue;
+                if (definition.getFactoryMethodName() == null) continue;
+                boolean owned = configName.equals(definition.getFactoryBeanName());
+                if (!owned && definition.getFactoryBeanName() == null) {
+                    String beanClassName = definition.getBeanClassName();
+                    if (configClass.getName().equals(beanClassName)) {
+                        owned = true;
+                    } else {
+                        Method declared = findMethod(configClass, definition.getFactoryMethodName());
+                        owned = declared != null && Modifier.isStatic(declared.getModifiers());
+                    }
+                }
+                if (!owned) continue;
                 Class<?> beanType = factory.getType(name, false);
                 if (beanType != null && chainType.isAssignableFrom(beanType)) {
                     existing.put(name, definition.getFactoryMethodName());
@@ -308,17 +333,18 @@ final class SpringSecurityReloadGuard {
     }
 
     /**
-     * 解析链工厂方法参数：通过 BeanFactory 标准依赖解析（HttpSecurity 为 prototype，每次得到新实例；
-     * 额外参数支持 @Qualifier / 泛型 / 唯一候选；失败或歧义告警并提示重启）。
+     * 解析链工厂方法参数：支持 BeanFactory 标准依赖解析（HttpSecurity prototype / @Qualifier / 泛型），
+     * 并补充 @Value（占位符与 SpEL）、Optional、缺失时非必需解析回退；失败或歧义仍告警并提示重启。
      */
-    private static Object[] resolveArguments(ConfigurableListableBeanFactory factory, String configBeanName,
+    private static Object[] resolveArguments(ConfigurableApplicationContext context,
+                                             ConfigurableListableBeanFactory factory, String configBeanName,
                                              Method method) {
         int count = method.getParameterCount();
         Object[] args = new Object[count];
         for (int i = 0; i < count; i++) {
+            MethodParameter parameter = new MethodParameter(method, i);
             try {
-                DependencyDescriptor descriptor = new DependencyDescriptor(new MethodParameter(method, i), true);
-                Object value = factory.resolveDependency(descriptor, configBeanName);
+                Object value = resolveParameter(context, factory, configBeanName, parameter);
                 if (value == null) {
                     HotReloadLog.warn("[spring] cannot resolve parameter #" + i + " ("
                             + method.getParameterTypes()[i].getName() + ") of security chain factory '"
@@ -336,8 +362,56 @@ final class SpringSecurityReloadGuard {
         return args;
     }
 
+    private static Object resolveParameter(ConfigurableApplicationContext context,
+                                           ConfigurableListableBeanFactory factory,
+                                           String configBeanName, MethodParameter parameter) {
+        Class<?> type = parameter.getParameterType();
+        try {
+            Object value = factory.resolveDependency(new DependencyDescriptor(parameter, true), configBeanName);
+            if (value != null) {
+                return value;
+            }
+        } catch (Throwable ignored) {
+            // fall through to wrappers / @Value
+        }
+        try {
+            Object value = factory.resolveDependency(new DependencyDescriptor(parameter, false), configBeanName);
+            if (value != null) {
+                return value;
+            }
+        } catch (Throwable ignored) {
+            // fall through to Optional / @Value
+        }
+        if (Optional.class.isAssignableFrom(type)) {
+            try {
+                Object nested = factory.resolveDependency(
+                        new DependencyDescriptor(parameter.nestedIfOptional(), false), configBeanName);
+                return Optional.ofNullable(nested);
+            } catch (Throwable ignored) {
+                return Optional.empty();
+            }
+        }
+        Value valueAnnotation = parameter.getParameterAnnotation(Value.class);
+        if (valueAnnotation != null) {
+            String raw = valueAnnotation.value();
+            if (raw != null) {
+                Object candidate = context.getEnvironment().resolvePlaceholders(raw);
+                BeanExpressionResolver resolver = factory.getBeanExpressionResolver();
+                if (resolver != null && candidate instanceof String text && text.contains("#{")) {
+                    candidate = resolver.evaluate(text, new BeanExpressionContext(factory, null));
+                }
+                return factory.getTypeConverter().convertIfNecessary(candidate, type);
+            }
+        }
+        return null;
+    }
+
     private static Object invokeFactoryMethod(Object config, Method method, Object[] args, boolean proxied)
             throws Exception {
+        if (Modifier.isStatic(method.getModifiers())) {
+            method.setAccessible(true);
+            return method.invoke(null, args);
+        }
         if (!proxied) {
             method.setAccessible(true);
             return method.invoke(config, args);
@@ -420,17 +494,79 @@ final class SpringSecurityReloadGuard {
         return false;
     }
 
-    static Method findMethod(Class<?> type, String name) {
-        if (name == null) return null;
-        Method found = null;
-        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
-            for (Method method : current.getDeclaredMethods()) {
-                if (!method.getName().equals(name) || method.isBridge() || method.isSynthetic()) continue;
-                if (found != null) return null;
-                found = method;
+    /**
+     * 定位 static @Bean 形式的 SecurityFilterChain 工厂方法：优先当前变更配置类，
+     * 再按 BeanDefinition / @Configuration Bean 反查其他配置类（兼容 Spring 将静态 @Bean 的
+     * factoryBeanName 置空或指向不同配置类的场景）。
+     */
+    private static Method findStaticChainMethod(ConfigurableListableBeanFactory factory, Class<?> configClass,
+                                                String methodName, Class<?> chainType) {
+        Method direct = findMethod(configClass, methodName);
+        if (isUsableStaticChainMethod(direct, chainType)) {
+            return direct;
+        }
+        String beanClassName = null;
+        try {
+            for (String name : factory.getBeanDefinitionNames()) {
+                BeanDefinition definition = factory.getBeanDefinition(name);
+                if (definition.getFactoryBeanName() == null && methodName.equals(definition.getFactoryMethodName())) {
+                    String candidate = definition.getBeanClassName();
+                    if (candidate != null && !candidate.isBlank()) {
+                        beanClassName = candidate;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // fall through
+        }
+        if (beanClassName != null) {
+            try {
+                Class<?> candidate = Class.forName(beanClassName, false, configClass.getClassLoader());
+                Method method = findMethod(candidate, methodName);
+                if (isUsableStaticChainMethod(method, chainType)) {
+                    return method;
+                }
+            } catch (Throwable ignored) {
+                // fall through
             }
         }
-        return found;
+        try {
+            for (String configBeanName : factory.getBeanNamesForAnnotation(Configuration.class)) {
+                try {
+                    Object bean = factory.getBean(configBeanName);
+                    Class<?> userClass = ClassUtils.getUserClass(bean.getClass());
+                    Method method = findMethod(userClass, methodName);
+                    if (isUsableStaticChainMethod(method, chainType)) {
+                        return method;
+                    }
+                } catch (Throwable ignored) {
+                    // ignore one candidate
+                }
+            }
+        } catch (Throwable ignored) {
+            // ignore
+        }
+        return null;
+    }
+
+    private static boolean isUsableStaticChainMethod(Method method, Class<?> chainType) {
+        return method != null && Modifier.isStatic(method.getModifiers())
+                && chainType.isAssignableFrom(method.getReturnType());
+    }
+
+    static Method findMethod(Class<?> type, String name) {
+        if (name == null) return null;
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            Method found = null;
+            for (Method method : current.getDeclaredMethods()) {
+                if (!method.getName().equals(name) || method.isBridge() || method.isSynthetic()) continue;
+                if (found != null) return null; // 同一类内重载无法确定
+                found = method;
+            }
+            if (found != null) return found; // 子类覆盖优先，不再被父类同名方法判为歧义
+        }
+        return null;
     }
 
     static Object unwrap(Object filter) throws ReflectiveOperationException {

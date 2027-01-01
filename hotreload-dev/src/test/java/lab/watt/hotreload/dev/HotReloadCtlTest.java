@@ -379,8 +379,7 @@ class HotReloadCtlTest {
     }
 
     @Test
-    void compileArgumentValidationAndCommandBuilder() {
-        assertEquals(List.of("mvn", "-q", "-DskipTests", "compile"), HotReloadCtl.buildCompileCommand(List.of()));
+    void compileArgumentValidationAndCommandBuilder() {        assertEquals(List.of("mvn", "-q", "-DskipTests", "compile"), HotReloadCtl.buildCompileCommand(List.of()));
         assertEquals(List.of("gradle", "compileJava"), HotReloadCtl.buildCompileCommand(List.of("gradle", "compileJava")));
 
         HotReloadCtl.BuildRunner noop = (command, cwd, out, err) -> 0;
@@ -727,6 +726,190 @@ class HotReloadCtlTest {
         assertEquals(1, none.code());
         assertTrue(none.out().isEmpty(), none.out());
         assertTrue(none.err().contains("no controller method matches"), none.err());
+    }
+
+    @Test
+    void applyRunsBuildTriggersAndAwaitsReload() {
+        AtomicReference<List<String>> seenCommand = new AtomicReference<>();
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":2,\"skipped\":0,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = runWith((command, cwd, out, err) -> {
+            seenCommand.set(command);
+            return 0;
+        }, "apply", String.valueOf(port));
+        assertEquals(0, result.code(), result.err());
+        assertEquals(List.of("mvn", "-q", "-DskipTests", "compile"), seenCommand.get());
+        assertEquals("apply_method=hot-swap", result.out());
+        assertEquals(List.of("GET /status", "POST /trigger", "POST /await"), requests);
+    }
+
+    @Test
+    void applyWithCustomCommandAndCwd(@TempDir Path tempDir) {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":0,\"skipped\":1,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "apply",
+                String.valueOf(port), "--cwd", tempDir.toString(), "--", "gradle", "compileJava");
+        assertEquals(0, result.code(), result.err());
+        assertEquals("apply_method=no-change", result.out());
+        assertEquals(List.of("GET /status", "POST /trigger", "POST /await"), requests);
+    }
+
+    @Test
+    void applyOutputJsonWhenRequested() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":1,\"skipped\":0,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "apply", String.valueOf(port), "--json");
+        assertEquals(0, result.code(), result.err());
+        assertTrue(result.out().contains("\"apply_method\":\"hot-swap\""), result.out());
+        assertTrue(result.out().contains("\"exit_code\":0"), result.out());
+    }
+
+    @Test
+    void applyCompileFailureReturnsExitOne() {
+        RunResult result = runWith((command, cwd, out, err) -> 1, "apply", String.valueOf(port));
+        assertEquals(1, result.code());
+        assertTrue(result.out().isEmpty(), result.out());
+        assertTrue(result.err().contains("build command failed with exit code 1"), result.err());
+        assertTrue(requests.isEmpty(), requests.toString());
+    }
+
+    @Test
+    void applyRefusedReturnsExitTwo() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":0,\"skipped\":0,\"rejected\":1,\"failed\":1,\"restartRequested\":false,\"reason\":\"needs restart\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "apply", String.valueOf(port));
+        assertEquals(2, result.code(), result.err());
+        assertTrue(result.out().contains("apply_method=refused"), result.out());
+        assertTrue(result.out().contains("needs restart"), result.out());
+    }
+
+    @Test
+    void applyFastRestartReturnsExitZero() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":0,\"skipped\":0,\"rejected\":1,\"failed\":1,\"restartRequested\":true,\"reason\":\"needs restart\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "apply", String.valueOf(port));
+        assertEquals(0, result.code(), result.err());
+        assertTrue(result.out().contains("apply_method=fast-restart"), result.out());
+    }
+
+    @Test
+    void applyTimeoutReturnsExitThree() {
+        responseBody = "{\"completed\":false,\"generation\":0,\"applied\":0,\"skipped\":0,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "apply", String.valueOf(port));
+        assertEquals(3, result.code(), result.err());
+        assertTrue(result.out().contains("apply_method=timeout"), result.out());
+    }
+
+    @Test
+    void waitTriggersAndAwaitsReload() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":1,\"skipped\":0,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = run("wait", String.valueOf(port));
+        assertEquals(0, result.code(), result.err());
+        assertEquals("apply_method=hot-swap", result.out());
+        assertEquals(List.of("GET /status", "POST /trigger", "POST /await"), requests);
+    }
+
+    @Test
+    void waitJsonOutput() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":0,\"skipped\":1,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = run("wait", String.valueOf(port), "--json");
+        assertEquals(0, result.code(), result.err());
+        assertTrue(result.out().contains("\"apply_method\":\"no-change\""), result.out());
+    }
+
+    @Test
+    void compileWaitFlagBehavesLikeApply() {
+        responseBody = "{\"completed\":true,\"generation\":1,\"applied\":1,\"skipped\":0,\"rejected\":0,\"failed\":0,\"restartRequested\":false,\"reason\":\"\"}";
+        RunResult result = runWith((command, cwd, out, err) -> 0, "compile", String.valueOf(port), "--wait");
+        assertEquals(0, result.code(), result.err());
+        assertTrue(result.out().contains("apply_method=hot-swap"), result.out());
+        assertEquals(List.of("GET /status", "POST /trigger", "POST /await"), requests);
+    }
+
+    @Test
+    void applyAndWaitRejectInvalidOptions() {
+        RunResult badTimeout = runWith((command, cwd, out, err) -> 0, "apply", String.valueOf(port), "--timeout", "abc");
+        assertEquals(2, badTimeout.code());
+        assertTrue(badTimeout.err().contains("invalid --timeout"), badTimeout.err());
+
+        RunResult waitOnStatus = runWith((command, cwd, out, err) -> 0, "status", String.valueOf(port), "--wait");
+        assertEquals(2, waitOnStatus.code());
+        assertTrue(waitOnStatus.err().contains("--wait is only supported"), waitOnStatus.err());
+    }
+
+    @Test
+    void setupWritesSkillAndMcpConfig(@TempDir Path tempDir) throws IOException {
+        Path dummyJar = tempDir.resolve("hotreload-dev-0.3.0-SNAPSHOT.jar");
+        Files.writeString(dummyJar, "dummy", StandardCharsets.UTF_8);
+
+        RunResult result = run("setup", "--project", tempDir.toString(), "--jar", dummyJar.toString());
+        assertEquals(0, result.code(), result.err());
+
+        Path claudeSkill = tempDir.resolve(".claude/skills/hotreload/SKILL.md");
+        Path agentsSkill = tempDir.resolve(".agents/skills/hotreload/SKILL.md");
+        assertTrue(Files.isRegularFile(claudeSkill), "claude skill 应写入");
+        assertTrue(Files.isRegularFile(agentsSkill), "agents skill 应写入");
+        String skill = Files.readString(claudeSkill, StandardCharsets.UTF_8);
+        assertTrue(skill.contains("name: hotreload"), skill);
+        assertTrue(skill.contains("apply_method"), skill);
+        assertEquals(skill, Files.readString(agentsSkill, StandardCharsets.UTF_8));
+
+        Map<String, Object> mcp = object(Json.parse(Files.readString(
+                tempDir.resolve(".mcp.json"), StandardCharsets.UTF_8)));
+        Map<?, ?> servers = object(mcp.get("mcpServers"));
+        Map<?, ?> hotreload = object(servers.get("hotreload"));
+        assertEquals("java", hotreload.get("command"));
+        List<?> args = list(hotreload.get("args"));
+        assertEquals(dummyJar.toString(), args.get(1));
+        assertEquals("lab.watt.hotreload.dev.mcp.HotReloadMcpServer", args.get(2));
+
+        Map<String, Object> cursor = object(Json.parse(Files.readString(
+                tempDir.resolve(".cursor/mcp.json"), StandardCharsets.UTF_8)));
+        assertEquals("java", object(object(cursor.get("mcpServers")).get("hotreload")).get("command"));
+    }
+
+    @Test
+    void setupIsIdempotentAndPreservesExistingServers(@TempDir Path tempDir) throws IOException {
+        Path dummyJar = tempDir.resolve("hotreload-dev.jar");
+        Files.writeString(dummyJar, "dummy", StandardCharsets.UTF_8);
+
+        Path mcpFile = tempDir.resolve(".mcp.json");
+        Files.writeString(mcpFile, """
+                {"mcpServers":{"other":{"command":"node","args":["x"]}},"保留字段":42}
+                """, StandardCharsets.UTF_8);
+
+        RunResult first = run("setup", "--project", tempDir.toString(), "--jar", dummyJar.toString());
+        assertEquals(0, first.code(), first.err());
+        RunResult second = run("setup", "--project", tempDir.toString(), "--jar", dummyJar.toString());
+        assertEquals(0, second.code(), second.err());
+
+        Map<String, Object> mcp = object(Json.parse(Files.readString(mcpFile, StandardCharsets.UTF_8)));
+        Map<?, ?> servers = object(mcp.get("mcpServers"));
+        assertTrue(servers.containsKey("other"), "已有其它 server 应保留");
+        assertEquals(42L, ((Number) mcp.get("保留字段")).longValue(), "已有顶层字段应保留");
+        assertTrue(servers.containsKey("hotreload"), "hotreload server 应存在");
+    }
+
+    @Test
+    void setupGlobalPrintsCommands(@TempDir Path tempDir) throws IOException {
+        Path dummyJar = tempDir.resolve("hotreload-dev.jar");
+        Files.writeString(dummyJar, "dummy", StandardCharsets.UTF_8);
+
+        RunResult result = run("setup", "--global", "--jar", dummyJar.toString());
+        assertEquals(0, result.code(), result.err());
+        assertTrue(result.out().contains("claude mcp add hotreload"), result.out());
+        assertTrue(result.out().contains("codex mcp add hotreload"), result.out());
+        assertTrue(result.out().contains("Cursor"), result.out());
+        assertTrue(result.out().contains(dummyJar.toString()), result.out());
+    }
+
+    @Test
+    void setupMissingJarReturnsOne(@TempDir Path tempDir) {
+        RunResult result = run("setup", "--project", tempDir.toString());
+        assertEquals(1, result.code());
+        assertTrue(result.err().contains("cannot locate hotreload-dev jar"), result.err());
+    }
+
+    @Test
+    void setupRejectsExtraArguments(@TempDir Path tempDir) {
+        RunResult result = run("setup", tempDir.toString(), "extra");
+        assertEquals(2, result.code());
+        assertTrue(result.err().contains("too many arguments"), result.err());
     }
 
     private static int lineOf(String source, String needle) {

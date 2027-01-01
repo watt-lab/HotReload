@@ -205,6 +205,42 @@ public final class DirectoryWatcher implements AutoCloseable {
         }
     }
 
+    /**
+     * 扫描重建目录中的文件，对快照中不存在的文件补发 CREATE 事件并更新快照。
+     * 用于目录删除后立即重建的场景：重建前创建的文件事件可能已丢失（旧 WatchKey 失效）。
+     */
+    private void emitCreatesForNewDirectory(Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return;
+        }
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(dir)) {
+            for (Path child : children) {
+                try {
+                    if (Files.isRegularFile(child)) {
+                        if (!snapshot.containsKey(child)) {
+                            FileStamp stamp = stampOf(child);
+                            if (stamp != null) {
+                                snapshot.put(child, stamp);
+                                FileChange change = new FileChange(child, rootOf(dir), FileChangeKind.CREATE);
+                                try {
+                                    listener.accept(change);
+                                } catch (Throwable t) {
+                                    HotReloadLog.warn("file change listener failed for " + child + ": " + t, t);
+                                }
+                            }
+                        }
+                    } else if (Files.isDirectory(child)) {
+                        emitCreatesForNewDirectory(child);
+                    }
+                } catch (RuntimeException e) {
+                    HotReloadLog.warn("cannot scan path " + child + ": " + e);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            HotReloadLog.warn("cannot scan directory " + dir + ": " + e);
+        }
+    }
+
     private FileStamp stampOf(Path file) {
         try {
             BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class);
@@ -262,11 +298,16 @@ public final class DirectoryWatcher implements AutoCloseable {
                 if (kind == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(child)) {
                     // 新建或同名重建目录：取消同名旧注册并递归注册，保证后续文件事件不丢失
                     registerRecursively(child);
+                    // 重建前可能已有文件创建（旧 WatchKey 已失效，CREATE 事件丢失），扫描补发
+                    emitCreatesForNewDirectory(child);
                     continue;
                 }
                 if (kind == StandardWatchEventKinds.ENTRY_DELETE) {
-                    // 被监听的子目录被删除：立即解除旧注册，避免残留 watchedDirs/Key 挡住同名重建
-                    unregisterDirectoryTree(child);
+                    // 被监听的子目录被删除：若目录已同名重建（仍存在），不注销——旧 WatchKey 仍可投递
+                    // 重建前已创建文件的 CREATE 事件；ENTRY_CREATE 分支会重新注册并补发遗漏事件
+                    if (!Files.exists(child)) {
+                        unregisterDirectoryTree(child);
+                    }
                 }
                 FileChangeKind changeKind = kind == StandardWatchEventKinds.ENTRY_CREATE
                         ? FileChangeKind.CREATE

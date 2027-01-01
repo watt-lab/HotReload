@@ -1,5 +1,6 @@
 package lab.watt.hotreload.idea;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -7,12 +8,14 @@ import java.util.List;
  */
 public final class HotReloadRestartGuide {
 
+    private static final String STANDARD_JDK_ITEM_PREFIX = "标准 JDK 下的结构变更";
+
     private static final List<String> ITEMS = List.of(
-            "再次修改父类、非 JBR 下修改父类或接口、删除类文件（类层级变更受 JBR 构建与 GC 影响）",
-            "启动期配置 / 端口变更 / 新增依赖 / Spring Boot fat-jar",
-            "Security 过滤链工厂方法参数无法解析 / 配置无法验证（定义增删、顺序变化已支持热重建）",
-            "仅标准 JDK 下增删方法 / 字段（需改用 JBR）",
-            "其它 README 标注不支持项：改层级、无法重定义的类"
+            "再次修改父类、删除类文件（自动触发 Fast Restart；连续超过 3 次需手动重启应用）",
+            "标准 JDK 下的结构变更：增删方法 / 字段、改注解值、接口增删或修改父类（需使用 JBR 增强模式）",
+            "启动期配置（如 context-path 等）与 BOOT-INF/lib 依赖类改动（BOOT-INF/lib 变化自动触发 Fast Restart）",
+            "Hibernate 实体结构 / 映射变更（自动触发 Fast Restart），以及 Security 过滤链工厂方法参数仍无法解析 / 配置无法验证",
+            "JVM 拒绝重定义的类（JDK 内部类 / 固定类）等无法重定义场景"
     );
 
     private HotReloadRestartGuide() {
@@ -20,6 +23,18 @@ public final class HotReloadRestartGuide {
 
     public static List<String> items() {
         return ITEMS;
+    }
+
+    /**
+     * 按当前运行模式返回相关项：JBR 增强模式下不再展示标准 JDK 结构变更提示。
+     */
+    public static List<String> items(boolean enhanced) {
+        if (!enhanced) {
+            return ITEMS;
+        }
+        List<String> filtered = new ArrayList<>(ITEMS);
+        filtered.removeIf(item -> item.startsWith(STANDARD_JDK_ITEM_PREFIX));
+        return filtered;
     }
 
     public static String text() {

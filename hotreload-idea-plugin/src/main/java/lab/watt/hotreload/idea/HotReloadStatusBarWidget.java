@@ -5,7 +5,10 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.IconLoader;
 import com.intellij.openapi.wm.StatusBar;
 import com.intellij.openapi.wm.StatusBarWidget;
+import com.intellij.openapi.wm.ToolWindow;
+import com.intellij.openapi.wm.ToolWindowManager;
 import com.intellij.ui.JBColor;
+import com.intellij.util.Consumer;
 import com.intellij.util.IconUtil;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
@@ -21,6 +24,7 @@ import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.event.MouseEvent;
 
 /**
  * 状态栏小组件：显示插件图标 + 最近重载类数，完整信息在悬浮提示里。
@@ -35,13 +39,25 @@ public final class HotReloadStatusBarWidget implements StatusBarWidget, StatusBa
     private static final JLabel MEASURER = new JLabel();
     private static final Icon LOGO = loadLogo();
 
+    private final Project project;
     private final HotReloadStatusMonitor monitor;
     private final Runnable listener = this::refresh;
     private volatile StatusBar statusBar;
 
     public HotReloadStatusBarWidget(Project project) {
+        this.project = project;
         this.monitor = HotReloadStatusMonitor.getInstance(project);
         this.monitor.addListener(listener);
+    }
+
+    @Override
+    public Consumer<MouseEvent> getClickConsumer() {
+        return event -> {
+            ToolWindow toolWindow = ToolWindowManager.getInstance(project).getToolWindow("HotReload");
+            if (toolWindow != null) {
+                toolWindow.show(null);
+            }
+        };
     }
 
     @Override
@@ -83,14 +99,11 @@ public final class HotReloadStatusBarWidget implements StatusBarWidget, StatusBa
         StringBuilder tooltip = new StringBuilder("<html>");
         tooltip.append("<b>HotReload：").append(statusName(snapshot.status())).append("</b>");
         boolean enhanced = "enhanced".equals(snapshot.mode());
-        tooltip.append("<br>模式：").append(enhanced ? "增强模式（JBR）" : "标准 JDK");
+        tooltip.append("<br>模式：").append(enhanced ? "JBR 增强模式（支持结构热更）" : "标准 JDK（仅支持方法体重载）");
         if (enhanced) {
-            tooltip.append("<br>JBR 提示：新增实例字段对已有对象为默认值（0/null），初始化器仅对新对象生效");
-            tooltip.append("<br>JBR 提示：类层级变更受 JBR 构建与 GC 影响；再次修改父类仍需重启");
+            tooltip.append("<br>提示：新增字段对已有对象为默认值；再次修改父类需重启");
         } else {
-            tooltip.append("<br>标准 JDK：仅方法体重载，结构改动需 JBR");
-            tooltip.append("<br>JBR 增强模式：新增实例字段对已有对象为默认值（0/null）；");
-            tooltip.append("类层级变更受 JBR 构建与 GC 影响，再次修改父类仍需重启");
+            tooltip.append("<br>提示：增删方法/字段、改接口/父类需 JBR（设置页可一键启用）");
         }
         if (!snapshot.redefined().isBlank()) {
             tooltip.append("<br>最近重载：").append(HotReloadStatusMonitor.escape(snapshot.redefined()));

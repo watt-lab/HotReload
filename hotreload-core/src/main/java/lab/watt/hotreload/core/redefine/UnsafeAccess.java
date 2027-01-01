@@ -11,7 +11,7 @@ import java.lang.reflect.Method;
  *
  * <p>Unsafe 不可用（或写入失败）时返回 {@code false} 作为失败标记，由上层回退反射并记日志。</p>
  */
-final class UnsafeAccess {
+public final class UnsafeAccess {
 
     private static final Object UNSAFE;
     private static final Method STATIC_FIELD_BASE;
@@ -26,6 +26,9 @@ final class UnsafeAccess {
     private static final Method PUT_LONG;
     private static final Method PUT_FLOAT;
     private static final Method PUT_DOUBLE;
+    private static final Method COMPARE_AND_SWAP_INT;
+    private static final Method COMPARE_AND_SWAP_LONG;
+    private static final Method COMPARE_AND_SWAP_OBJECT;
 
     static {
         Object unsafe = null;
@@ -41,6 +44,9 @@ final class UnsafeAccess {
         Method putLong = null;
         Method putFloat = null;
         Method putDouble = null;
+        Method compareAndSwapInt = null;
+        Method compareAndSwapLong = null;
+        Method compareAndSwapObject = null;
         try {
             Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
             Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
@@ -58,6 +64,12 @@ final class UnsafeAccess {
             putLong = unsafeClass.getMethod("putLong", Object.class, long.class, long.class);
             putFloat = unsafeClass.getMethod("putFloat", Object.class, long.class, float.class);
             putDouble = unsafeClass.getMethod("putDouble", Object.class, long.class, double.class);
+            compareAndSwapInt = unsafeClass.getMethod("compareAndSwapInt",
+                    Object.class, long.class, int.class, int.class);
+            compareAndSwapLong = unsafeClass.getMethod("compareAndSwapLong",
+                    Object.class, long.class, long.class, long.class);
+            compareAndSwapObject = unsafeClass.getMethod("compareAndSwapObject",
+                    Object.class, long.class, Object.class, Object.class);
         } catch (Throwable t) {
             HotReloadLog.debug("[unsafe] sun.misc.Unsafe unavailable: " + t);
             unsafe = null;
@@ -75,12 +87,15 @@ final class UnsafeAccess {
         PUT_LONG = putLong;
         PUT_FLOAT = putFloat;
         PUT_DOUBLE = putDouble;
+        COMPARE_AND_SWAP_INT = compareAndSwapInt;
+        COMPARE_AND_SWAP_LONG = compareAndSwapLong;
+        COMPARE_AND_SWAP_OBJECT = compareAndSwapObject;
     }
 
     private UnsafeAccess() {
     }
 
-    static boolean isAvailable() {
+    public static boolean isAvailable() {
         return UNSAFE != null && STATIC_FIELD_BASE != null && PUT_OBJECT != null;
     }
 
@@ -119,6 +134,99 @@ final class UnsafeAccess {
                     + "." + field.getName() + ": " + cause(t));
             return false;
         }
+    }
+
+    /**
+     * 用 Unsafe CAS 写入实例字段（仅当字段当前值等于 expected 时原子写入），
+     * 成功返回 true；并发竞争失败/Unavailable/异常返回 false。浮点按位模式 CAS。
+     *
+     * <p>sub-word 字段（byte/short/char/boolean）不走 CAS：Unsafe 的 compareAndSwapInt
+     * 作用于字段偏移处 4 字节字，若偏移未 4 字节对齐会失败/异常，若相邻字节非零则整个
+     * 32 位 expected 不匹配导致 CAS 失败被计为 skipped、字段静默保持零值。sub-word 改用
+     * 普通写（先读后写，非原子但避免 CAS 宽度问题；InitFix 条件写场景并发竞争少）。</p>
+     */
+    public static boolean compareAndSwapInstance(Object target, Field field,
+                                          Object expected, Object newValue) {
+        if (!isAvailable() || target == null || field == null) {
+            return false;
+        }
+        try {
+            long offset = ((Number) OBJECT_FIELD_OFFSET.invoke(UNSAFE, field)).longValue();
+            Class<?> type = field.getType();
+            if (type == byte.class || type == short.class
+                    || type == char.class || type == boolean.class) {
+                // sub-word：普通写（非 CAS），避免 compareAndSwapInt 宽度/对齐问题
+                put(target, offset, type, newValue);
+                return true;
+            } else if (type == int.class) {
+                return casInt(target, offset, expected, newValue);
+            } else if (type == long.class) {
+                return casLong(target, offset, expected, newValue);
+            } else if (type == float.class) {
+                // 浮点按位模式走 compareAndSwapInt
+                return casInt(target, offset, expected, newValue);
+            } else if (type == double.class) {
+                // 双精度按位模式走 compareAndSwapLong
+                return casLong(target, offset, expected, newValue);
+            } else {
+                // 引用类型
+                return (boolean) COMPARE_AND_SWAP_OBJECT.invoke(UNSAFE, target, offset,
+                        expected, newValue);
+            }
+        } catch (Throwable t) {
+            HotReloadLog.debug("[unsafe] cas instance write failed for "
+                    + field.getDeclaringClass().getName() + "." + field.getName() + ": " + cause(t));
+            return false;
+        }
+    }
+
+    private static boolean casInt(Object target, long offset, Object expected, Object newValue) throws Throwable {
+        int expectedBits = toIntBits(expected);
+        int newBits = toIntBits(newValue);
+        return (boolean) COMPARE_AND_SWAP_INT.invoke(UNSAFE, target, offset, expectedBits, newBits);
+    }
+
+    private static boolean casLong(Object target, long offset, Object expected, Object newValue) throws Throwable {
+        long expectedBits = toLongBits(expected);
+        long newBits = toLongBits(newValue);
+        return (boolean) COMPARE_AND_SWAP_LONG.invoke(UNSAFE, target, offset, expectedBits, newBits);
+    }
+
+    private static int toIntBits(Object value) {
+        if (value instanceof Float f) {
+            // 浮点按位模式转换，避免 intValue() 丢位
+            return Float.floatToRawIntBits(f.floatValue());
+        }
+        if (value instanceof Character ch) {
+            return (int) ch.charValue();
+        }
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value instanceof Boolean bool) {
+            return bool ? 1 : 0;
+        }
+        if (value == null) {
+            return 0;
+        }
+        return Float.floatToRawIntBits(Float.parseFloat(String.valueOf(value)));
+    }
+
+    private static long toLongBits(Object value) {
+        if (value instanceof Double d) {
+            // 双精度按位模式转换，避免 longValue() 丢位
+            return Double.doubleToRawLongBits(d.doubleValue());
+        }
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        if (value instanceof Character ch) {
+            return (long) ch.charValue();
+        }
+        if (value == null) {
+            return 0L;
+        }
+        return Double.doubleToRawLongBits(Double.parseDouble(String.valueOf(value)));
     }
 
     private static void put(Object base, long offset, Class<?> type, Object value) throws Throwable {

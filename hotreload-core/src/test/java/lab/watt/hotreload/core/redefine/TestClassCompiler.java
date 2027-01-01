@@ -23,7 +23,7 @@ import java.util.stream.Stream;
  * 用 {@link URLClassLoader} 从 v1 输出目录加载类，把 v2 字节码写入临时 watch 根目录，
  * 结束时清理临时目录。无需真实 JBR / Instrumentation。
  */
-final class TestClassCompiler implements AutoCloseable {
+public final class TestClassCompiler implements AutoCloseable {
 
     private final Path baseDir;
     private final Path v1Dir;
@@ -31,7 +31,7 @@ final class TestClassCompiler implements AutoCloseable {
     private final URLClassLoader loader;
     private int compileCounter;
 
-    TestClassCompiler(Path baseDir) throws IOException {
+    public TestClassCompiler(Path baseDir) throws IOException {
         this.baseDir = baseDir.toAbsolutePath();
         this.v1Dir = this.baseDir.resolve("v1-classes");
         this.watchRoot = this.baseDir.resolve("watch");
@@ -41,35 +41,46 @@ final class TestClassCompiler implements AutoCloseable {
                 TestClassCompiler.class.getClassLoader());
     }
 
-    Path watchRoot() {
+    public Path watchRoot() {
         return watchRoot;
+    }
+
+    /**
+     * v1 类输出目录的 URL：供测试用第二个 ClassLoader 加载同名类（多 ClassLoader 场景）。
+     */
+    public URL v1ClassesUrl() {
+        try {
+            return v1Dir.toUri().toURL();
+        } catch (Exception e) {
+            throw new IllegalStateException("cannot build v1 classes url", e);
+        }
     }
 
     /**
      * 编译 v1 版本源码到类加载目录。
      */
-    void compileV1(String className, String source) throws IOException {
+    public void compileV1(String className, String source) throws IOException {
         compile(className, source, v1Dir);
     }
 
     /**
      * 从 v1 类加载器加载类。
      */
-    Class<?> loadV1(String className) throws ClassNotFoundException {
+    public Class<?> loadV1(String className) throws ClassNotFoundException {
         return loader.loadClass(className);
     }
 
     /**
      * 把 v1 字节码复制到 watch 根目录（用于首次刷新建立基线）。
      */
-    void publishV1(String className) throws IOException {
+    public void publishV1(String className) throws IOException {
         copyClassFiles(v1Dir, watchRoot);
     }
 
     /**
      * 编译 v2 版本源码，并把产出的全部 .class 文件写入 watch 根目录。
      */
-    void publishV2(String className, String source) throws IOException {
+    public void publishV2(String className, String source) throws IOException {
         Path v2Dir = baseDir.resolve("v2-" + (compileCounter + 1));
         compile(className, source, v2Dir);
         copyClassFiles(v2Dir, watchRoot);

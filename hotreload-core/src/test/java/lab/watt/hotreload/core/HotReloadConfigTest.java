@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -72,6 +73,69 @@ class HotReloadConfigTest {
             assertEquals(50L, HotReloadConfig.load().debounceMillis());
         } finally {
             System.clearProperty("hotreload.debounce");
+        }
+    }
+
+    @Test
+    void stallTimeoutDefaultsAndReadsSystemProperty() {
+        assertEquals(15000L, HotReloadConfig.load().stallTimeoutMs(), "卡顿 watchdog 默认阈值 15000ms");
+        System.setProperty("hotreload.stall-timeout-ms", "1234");
+        try {
+            assertEquals(1234L, HotReloadConfig.load().stallTimeoutMs());
+        } finally {
+            System.clearProperty("hotreload.stall-timeout-ms");
+        }
+        System.setProperty("hotreload.stall-timeout-ms", "0");
+        try {
+            assertEquals(0L, HotReloadConfig.load().stallTimeoutMs(), "0 表示关闭 watchdog");
+        } finally {
+            System.clearProperty("hotreload.stall-timeout-ms");
+        }
+        System.setProperty("hotreload.stall-timeout-ms", "abc");
+        try {
+            assertEquals(15000L, HotReloadConfig.load().stallTimeoutMs(), "非法值回退默认");
+        } finally {
+            System.clearProperty("hotreload.stall-timeout-ms");
+        }
+    }
+
+    @Test
+    void perfLogAndSlowPluginThresholdDefaultsAndOverrides() {
+        assertFalse(HotReloadConfig.load().perfLog(), "perf-log 默认关闭");
+        assertEquals(500L, HotReloadConfig.load().slowPluginThresholdMs(), "慢插件阈值默认 500ms");
+        System.setProperty("hotreload.perf-log", "true");
+        System.setProperty("hotreload.slow-plugin-ms", "120");
+        try {
+            assertTrue(HotReloadConfig.load().perfLog());
+            assertEquals(120L, HotReloadConfig.load().slowPluginThresholdMs());
+        } finally {
+            System.clearProperty("hotreload.perf-log");
+            System.clearProperty("hotreload.slow-plugin-ms");
+        }
+    }
+
+    @Test
+    void extraClasspathAndWatchResourcesDefaultsEmpty() {
+        assertTrue(HotReloadConfig.load().extraClasspath().isEmpty(), "extra-classpath 默认空");
+        assertTrue(HotReloadConfig.load().watchResources().isEmpty(), "watch-resources 默认空");
+    }
+
+    @Test
+    void readsExtraClasspathAndWatchResourcesFromSystemProperty() {
+        System.setProperty("hotreload.extra-classpath", " D:/ovr/a ; D:/ovr/b ");
+        System.setProperty("hotreload.watch-resources", "D:/res/c, D:/res/d");
+        try {
+            List<Path> extra = HotReloadConfig.load().extraClasspath();
+            assertEquals(2, extra.size());
+            assertEquals(Path.of("D:/ovr/a").toAbsolutePath().normalize(), extra.get(0));
+            assertEquals(Path.of("D:/ovr/b").toAbsolutePath().normalize(), extra.get(1));
+            List<Path> resources = HotReloadConfig.load().watchResources();
+            assertEquals(2, resources.size());
+            assertEquals(Path.of("D:/res/c").toAbsolutePath().normalize(), resources.get(0));
+            assertEquals(Path.of("D:/res/d").toAbsolutePath().normalize(), resources.get(1));
+        } finally {
+            System.clearProperty("hotreload.extra-classpath");
+            System.clearProperty("hotreload.watch-resources");
         }
     }
 }

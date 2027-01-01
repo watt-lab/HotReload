@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +19,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -55,7 +58,7 @@ class HotReloadMcpServerTest {
         }
     }
 
-    private static final class ExtendedRecordingClient implements HotReloadMcpServer.ControlClient {
+    private static class ExtendedRecordingClient implements HotReloadMcpServer.ControlClient {
         final List<String> calls = new ArrayList<>();
         String body = "{\"ok\":true}";
         int statusCode = 200;
@@ -96,6 +99,38 @@ class HotReloadMcpServerTest {
         @Override
         public HotReloadCtl.ControlResponse sql(boolean clear, int port, String token) throws Exception {
             calls.add("sql:" + clear + ":" + port + ":" + token);
+            return respond();
+        }
+
+        @Override
+        public HotReloadCtl.ApplyResult apply(List<String> buildCommand, Path cwd, int port,
+                                              String token, long timeoutMs, PrintStream err) throws Exception {
+            calls.add("apply:" + buildCommand + ":" + cwd + ":" + port + ":" + token + ":" + timeoutMs);
+            return new HotReloadCtl.ApplyResult(0, "hot-swap", "apply_method=hot-swap", "");
+        }
+
+        @Override
+        public HotReloadCtl.ApplyResult wait(int port, String token, long timeoutMs) throws Exception {
+            calls.add("wait:" + port + ":" + token + ":" + timeoutMs);
+            return new HotReloadCtl.ApplyResult(0, "no-change", "apply_method=no-change", "");
+        }
+
+        @Override
+        public HotReloadCtl.ControlResponse stale(int port, String token) throws Exception {
+            calls.add("stale:" + port + ":" + token);
+            return respond();
+        }
+
+        @Override
+        public HotReloadCtl.ControlResponse diagnose(int port, String token) throws Exception {
+            calls.add("diagnose:" + port + ":" + token);
+            return respond();
+        }
+
+        @Override
+        public HotReloadCtl.ControlResponse inspect(String className, Integer instanceId, String field,
+                                                   int port, String token) throws Exception {
+            calls.add("inspect:" + className + ":" + instanceId + ":" + field + ":" + port + ":" + token);
             return respond();
         }
     }
@@ -163,7 +198,7 @@ class HotReloadMcpServerTest {
         Map<String, Object> resp = request(server(new RecordingClient()),
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
         List<Object> tools = list(object(resp.get("result")).get("tools"));
-        assertEquals(8, tools.size());
+        assertEquals(13, tools.size());
         List<String> names = new ArrayList<>();
         Map<String, Map<String, Object>> byName = new java.util.LinkedHashMap<>();
         for (Object item : tools) {
@@ -176,7 +211,8 @@ class HotReloadMcpServerTest {
         }
         assertEquals(List.of("hotreload_status", "hotreload_trigger", "hotreload_last_failure",
                 "hotreload_push", "hotreload_invoke", "hotreload_groovy", "hotreload_sql",
-                "hotreload_find_url"), names);
+                "hotreload_find_url", "hotreload_apply", "hotreload_wait",
+                "hotreload_check_stale", "hotreload_diagnose", "hotreload_inspect"), names);
 
         for (String legacy : List.of("hotreload_status", "hotreload_trigger", "hotreload_last_failure")) {
             Map<String, Object> schema = object(byName.get(legacy).get("inputSchema"));
@@ -279,6 +315,31 @@ class HotReloadMcpServerTest {
                 "groovy:return 1+1:19014:t3",
                 "sql:false:19015:null",
                 "sql:true:19016:t4"), client.calls);
+    }
+
+    @Test
+    void toolsCallRoutesApplyAndWaitToControlClient() {
+        ExtendedRecordingClient client = new ExtendedRecordingClient();
+        HotReloadMcpServer server = server((HotReloadMcpServer.ControlClient) client);
+
+        Map<String, Object> applyResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_apply\",\"arguments\":"
+                        + "{\"buildCommand\":[\"mvn\",\"compile\"],\"cwd\":\"/tmp\",\"timeoutMs\":5000,"
+                        + "\"port\":19031,\"token\":\"ta\"}}}");
+        assertCallResult(applyResp, false, "apply_method=hot-swap");
+        Map<String, Object> applyResult = object(applyResp.get("result"));
+        assertEquals("hot-swap", applyResult.get("applyMethod"));
+
+        Map<String, Object> waitResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_wait\",\"arguments\":"
+                        + "{\"timeoutMs\":3000,\"port\":19032,\"token\":\"tw\"}}}");
+        assertCallResult(waitResp, false, "apply_method=no-change");
+
+        assertEquals(List.of(
+                "apply:[mvn, compile]:" + Path.of("/tmp").toString() + ":19031:ta:5000",
+                "wait:19032:tw:3000"), client.calls);
     }
 
     @Test
@@ -562,6 +623,105 @@ class HotReloadMcpServerTest {
             assertEquals(List.of("GET /status"), requests);
         } finally {
             httpServer.stop(0);
+        }
+    }
+
+    @Test
+    void toolsCallRoutesEvidenceToolsToControlClient() {
+        ExtendedRecordingClient client = new ExtendedRecordingClient();
+        HotReloadMcpServer server = server((HotReloadMcpServer.ControlClient) client);
+
+        Map<String, Object> staleResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_check_stale\",\"arguments\":{\"port\":19041}}}");
+        assertCallResult(staleResp, false, "{\"ok\":true}");
+
+        Map<String, Object> diagnoseResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_diagnose\",\"arguments\":{\"port\":19042,\"token\":\"td\"}}}");
+        assertCallResult(diagnoseResp, false, "{\"ok\":true}");
+
+        request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_inspect\",\"arguments\":"
+                        + "{\"className\":\"com.Foo\",\"instanceId\":0,\"field\":\"name\",\"port\":19043,\"token\":\"ti\"}}}");
+
+        assertEquals(List.of(
+                "stale:19041:null",
+                "diagnose:19042:td",
+                "inspect:com.Foo:0:name:19043:ti"), client.calls);
+    }
+
+    @Test
+    void readOnlyModeRejectsWriteToolsAndAllowsReadTools() {
+        ExtendedRecordingClient client = new ExtendedRecordingClient();
+        HotReloadMcpServer server = new HotReloadMcpServer(new ByteArrayInputStream(new byte[0]),
+                new ByteArrayOutputStream(), (HotReloadMcpServer.ControlClient) client, "9.9.9-test", true);
+
+        Map<String, Object> triggerResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":80,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_trigger\",\"arguments\":{\"port\":19051}}}");
+        assertEquals(true, object(triggerResp.get("result")).get("isError"));
+        String text = (String) object(list(object(triggerResp.get("result")).get("content")).get(0)).get("text");
+        assertTrue(text.contains("只读模式"), text);
+
+        Map<String, Object> applyResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_apply\",\"arguments\":{\"port\":19052}}}");
+        assertEquals(true, object(applyResp.get("result")).get("isError"));
+
+        Map<String, Object> sqlClearResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":82,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_sql\",\"arguments\":{\"clear\":true,\"port\":19053}}}");
+        assertEquals(true, object(sqlClearResp.get("result")).get("isError"));
+
+        // 只读工具仍可用
+        Map<String, Object> statusResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":83,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_status\",\"arguments\":{\"port\":19054}}}");
+        assertCallResult(statusResp, false, "{\"ok\":true}");
+
+        Map<String, Object> staleResp = request(server,
+                "{\"jsonrpc\":\"2.0\",\"id\":84,\"method\":\"tools/call\",\"params\":"
+                        + "{\"name\":\"hotreload_check_stale\",\"arguments\":{\"port\":19055}}}");
+        assertCallResult(staleResp, false, "{\"ok\":true}");
+
+        // 写工具未被调用
+        assertTrue(client.calls.stream().noneMatch(c -> c.startsWith("trigger") || c.startsWith("apply")
+                || c.startsWith("sql:true")), client.calls.toString());
+    }
+
+    @Test
+    void resolveReadOnlyDetectsFlagAndEnv() {
+        assertFalse(HotReloadMcpServer.resolveReadOnly(new String[]{"status"}));
+        assertTrue(HotReloadMcpServer.resolveReadOnly(new String[]{"--read-only"}));
+        assertTrue(HotReloadMcpServer.resolveReadOnly(new String[]{"--readonly", "x"}));
+        assertFalse(HotReloadMcpServer.resolveReadOnly(new String[]{}));
+        assertFalse(HotReloadMcpServer.resolveReadOnly(null));
+    }
+
+    @Test
+    void watchdogTimeoutReturnsToolError() throws Exception {
+        ExtendedRecordingClient client = new ExtendedRecordingClient() {
+            @Override
+            public HotReloadCtl.ControlResponse stale(int port, String token) throws Exception {
+                new CountDownLatch(1).await(5, TimeUnit.SECONDS);
+                return super.stale(port, token);
+            }
+        };
+        HotReloadMcpServer server = server((HotReloadMcpServer.ControlClient) client);
+        long prev = HotReloadMcpServer.DEFAULT_TOOL_TIMEOUT_MS;
+        HotReloadMcpServer.DEFAULT_TOOL_TIMEOUT_MS = 200L;
+        try {
+            Map<String, Object> resp = request(server,
+                    "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":"
+                            + "{\"name\":\"hotreload_check_stale\",\"arguments\":{\"port\":19061}}}");
+            Map<String, Object> result = object(resp.get("result"));
+            assertEquals(true, result.get("isError"));
+            String text = (String) object(list(result.get("content")).get(0)).get("text");
+            assertTrue(text.contains("19061"), text);
+        } finally {
+            HotReloadMcpServer.DEFAULT_TOOL_TIMEOUT_MS = prev;
         }
     }
 

@@ -12,6 +12,7 @@ import com.intellij.ui.components.JBScrollPane;
 import com.intellij.ui.table.JBTable;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
+import com.intellij.util.ui.WrapLayout;
 
 import javax.swing.BorderFactory;
 import javax.swing.Box;
@@ -30,12 +31,14 @@ import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -44,12 +47,16 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * HotReload 工具窗口：顶部展示状态与手动重载入口，中间展示热重载历史，底部可展开「需重启的改动」清单。
+ * HotReload 工具窗口：顶部展示状态与手动重载入口，中间展示热重载历史，底部可展开「这些改动需要重启」清单。
  */
 public final class HotReloadToolWindowPanel {
 
     private static final DateTimeFormatter TIME_FORMAT =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
+
+    private static final String JBR_ENABLE_TOOLTIP =
+            "一键启用 JBR 增强模式：自动使用 IDEA 自带 JBR 运行并切换到结构热更模式，"
+                    + "无需手动选择项目 SDK 或修改启动参数；重启应用后生效";
 
     private static final JBColor COLOR_OK = new JBColor(new Color(0x1A7F37), new Color(0x3FB950));
     private static final JBColor COLOR_FAIL = new JBColor(new Color(0xCF222E), new Color(0xF85149));
@@ -65,6 +72,9 @@ public final class HotReloadToolWindowPanel {
     private final JBLabel manualStatus = new JBLabel("");
     private final JButton manualReloadButton = new JButton("手动重载", AllIcons.Actions.Refresh);
     private final JButton exportVmArgsButton = new JButton("导出 VM 参数");
+    private final JButton invokeMethodButton = new JButton("方法调用", AllIcons.Actions.Execute);
+    private final JButton mcpSetupButton = new JButton("MCP 配置", AllIcons.Actions.Install);
+    private final JButton jbrEnableButton = new JButton("启用 JBR");
     private final HistoryTableModel model = new HistoryTableModel();
     private final JBTable table = new JBTable(model) {
         @Override
@@ -83,6 +93,7 @@ public final class HotReloadToolWindowPanel {
     private final JBLabel restartHeader = new JBLabel();
     private final JPanel restartBody = new JPanel();
     private boolean restartExpanded;
+    private boolean restartEnhancedMode;
     private boolean manualReloading;
 
     public HotReloadToolWindowPanel(Project project, HotReloadStatusMonitor monitor) {
@@ -91,7 +102,7 @@ public final class HotReloadToolWindowPanel {
         initHeader();
         initTable();
         initRestartSection();
-        updateRestartSection();
+        updateRestartSection(false);
         updateManualReloadEnabled();
     }
 
@@ -111,19 +122,31 @@ public final class HotReloadToolWindowPanel {
         exportVmArgsButton.setFocusable(false);
         exportVmArgsButton.setToolTipText("查看并复制本地 IDEA 运行与外部容器 / 脚本的 VM 参数模板");
         exportVmArgsButton.addActionListener(event -> HotReloadVmArgsDialog.show(project));
+        invokeMethodButton.setFocusable(false);
+        invokeMethodButton.setToolTipText("选择类 / Spring Bean / 方法，填写 JSON 参数，调用 /invoke 展示结果");
+        invokeMethodButton.addActionListener(event -> HotReloadInvokeDialog.show(project));
+        mcpSetupButton.setFocusable(false);
+        mcpSetupButton.setToolTipText("安装官方 Agent Skill 与 MCP 配置到当前项目（幂等）");
+        mcpSetupButton.addActionListener(event -> HotReloadMcpSetupDialog.show(project));
+        jbrEnableButton.setFocusable(false);
+        jbrEnableButton.setToolTipText(JBR_ENABLE_TOOLTIP);
+        jbrEnableButton.addActionListener(event -> enableBundledJbr());
         manualStatus.setForeground(UIUtil.getContextHelpForeground());
-        manualStatus.setBorder(JBUI.Borders.empty(0, 8, 0, 0));
+        manualStatus.setBorder(JBUI.Borders.emptyTop(4));
+        manualStatus.setVisible(false);
 
-        JPanel buttonsRow = new JPanel();
-        buttonsRow.setLayout(new BoxLayout(buttonsRow, BoxLayout.X_AXIS));
+        // 窄面板下自动换行，避免按钮被挤压或截断
+        JPanel buttonsRow = new JPanel(new WrapLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(4)));
         buttonsRow.add(manualReloadButton);
-        buttonsRow.add(Box.createHorizontalStrut(JBUI.scale(6)));
         buttonsRow.add(exportVmArgsButton);
+        buttonsRow.add(invokeMethodButton);
+        buttonsRow.add(mcpSetupButton);
+        buttonsRow.add(jbrEnableButton);
 
         JPanel actionRow = new JPanel(new BorderLayout());
         actionRow.setBorder(JBUI.Borders.emptyTop(6));
-        actionRow.add(buttonsRow, BorderLayout.WEST);
-        actionRow.add(manualStatus, BorderLayout.CENTER);
+        actionRow.add(buttonsRow, BorderLayout.CENTER);
+        actionRow.add(manualStatus, BorderLayout.SOUTH);
 
         JPanel header = new JPanel(new BorderLayout());
         header.setBorder(JBUI.Borders.empty(8, 10, 6, 10));
@@ -165,12 +188,7 @@ public final class HotReloadToolWindowPanel {
     private void initRestartSection() {
         restartBody.setLayout(new BoxLayout(restartBody, BoxLayout.Y_AXIS));
         restartBody.setBorder(JBUI.Borders.emptyTop(4));
-        for (String item : HotReloadRestartGuide.items()) {
-            JBLabel line = new JBLabel("• " + item);
-            line.setForeground(UIUtil.getContextHelpForeground());
-            line.setAlignmentX(Component.LEFT_ALIGNMENT);
-            restartBody.add(line);
-        }
+        rebuildRestartBody(false);
         restartBody.setVisible(false);
 
         restartHeader.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
@@ -178,7 +196,7 @@ public final class HotReloadToolWindowPanel {
             @Override
             public void mouseClicked(MouseEvent event) {
                 restartExpanded = !restartExpanded;
-                updateRestartSection();
+                updateRestartSection(restartEnhancedMode);
             }
         });
 
@@ -191,8 +209,24 @@ public final class HotReloadToolWindowPanel {
         panel.add(restartPanel, BorderLayout.SOUTH);
     }
 
-    private void updateRestartSection() {
-        restartHeader.setText("<html>需重启的改动（" + HotReloadRestartGuide.items().size() + " 项） "
+    private void rebuildRestartBody(boolean enhanced) {
+        restartBody.removeAll();
+        for (String item : HotReloadRestartGuide.items(enhanced)) {
+            JBLabel line = new JBLabel("• " + item);
+            line.setForeground(UIUtil.getContextHelpForeground());
+            line.setAlignmentX(Component.LEFT_ALIGNMENT);
+            restartBody.add(line);
+        }
+        restartBody.revalidate();
+        restartBody.repaint();
+    }
+
+    private void updateRestartSection(boolean enhanced) {
+        if (enhanced != restartEnhancedMode) {
+            restartEnhancedMode = enhanced;
+            rebuildRestartBody(enhanced);
+        }
+        restartHeader.setText("<html>这些改动需要重启（" + HotReloadRestartGuide.items(enhanced).size() + " 项） "
                 + (restartExpanded ? "▾" : "▸") + "</html>");
         restartBody.setVisible(restartExpanded);
     }
@@ -203,6 +237,7 @@ public final class HotReloadToolWindowPanel {
 
     public void refresh() {
         ApplicationManager.getApplication().invokeLater(() -> {
+            boolean enhancedMode = false;
             boolean enabled = isEnabled();
             if (!enabled) {
                 statusLabel.setText("HotReload 已禁用（可在 Settings > Tools > HotReload 中启用）");
@@ -225,6 +260,7 @@ public final class HotReloadToolWindowPanel {
                     });
                     statusLabel.setIcon(dotIcon(statusColor(snapshot.status())));
                     boolean enhanced = "enhanced".equals(snapshot.mode());
+                    enhancedMode = enhanced;
                     modeLabel.setText(enhanced ? "增强模式（JBR）" : "标准 JDK");
                     modeLabel.setToolTipText(modeTooltip(enhanced));
                 }
@@ -232,8 +268,63 @@ public final class HotReloadToolWindowPanel {
             List<HotReloadStatusMonitor.Snapshot> history = monitor.history();
             model.setRows(history);
             cardsLayout.show(cards, history.isEmpty() ? "empty" : "table");
+            updateRestartSection(enhancedMode);
+            updateJbrButton(enhancedMode);
             updateManualReloadEnabled();
         });
+    }
+
+    private void enableBundledJbr() {
+        if (!isEnabled()) {
+            notifyDisabled();
+            return;
+        }
+        HotReloadSettings settings = HotReloadSettings.getInstance();
+        if (settings == null) {
+            return;
+        }
+        if (!JbrSupport.enableBundledStructureMode(settings)) {
+            notifyJbr("未找到 IDEA 自带 JetBrains Runtime（jbr）目录，请确认 IDE 安装完整。",
+                    NotificationType.WARNING);
+            return;
+        }
+        Path jbr = JbrSupport.bundledJbrPath();
+        notifyJbr("已启用 JBR 增强模式：重启应用后将自动使用 IDEA 自带 JBR（" + jbr + "）运行。",
+                NotificationType.INFORMATION);
+        updateJbrButton("enhanced".equals(currentMode()));
+    }
+
+    private void notifyJbr(String content, NotificationType type) {
+        try {
+            Notifications.Bus.notify(new Notification("HotReload", "HotReload JBR", content, type), project);
+        } catch (Throwable ignored) {
+            // ignore notification failure
+        }
+    }
+
+    private String currentMode() {
+        HotReloadStatusMonitor.Snapshot snapshot = monitor.snapshot();
+        return snapshot == null ? "" : snapshot.mode();
+    }
+
+    private void updateJbrButton(boolean enhanced) {
+        if (enhanced) {
+            jbrEnableButton.setText("JBR 已启用");
+            jbrEnableButton.setToolTipText("当前应用已以 JBR 增强模式运行");
+            jbrEnableButton.setEnabled(false);
+            return;
+        }
+        HotReloadSettings settings = HotReloadSettings.getInstance();
+        boolean pendingRestart = settings != null && settings.isUseBundledJbr();
+        if (pendingRestart) {
+            jbrEnableButton.setText("重启后启用 JBR");
+            jbrEnableButton.setToolTipText("已配置使用 IDEA 自带 JBR；重启应用后生效");
+            jbrEnableButton.setEnabled(false);
+            return;
+        }
+        jbrEnableButton.setText("启用 JBR");
+        jbrEnableButton.setToolTipText(JBR_ENABLE_TOOLTIP);
+        jbrEnableButton.setEnabled(isEnabled());
     }
 
     private void triggerManualReload() {
@@ -241,20 +332,28 @@ public final class HotReloadToolWindowPanel {
             return;
         }
         if (!isEnabled()) {
-            manualStatus.setText("HotReload 已禁用，未执行手动重载");
+            showManualStatus("HotReload 已禁用，未执行手动重载");
             notifyDisabled();
             updateManualReloadEnabled();
             return;
         }
         manualReloading = true;
         manualReloadButton.setEnabled(false);
-        manualStatus.setText("手动重载中…");
+        showManualStatus("手动重载中…");
         HotReloadManualReloader.trigger(project, result ->
                 ApplicationManager.getApplication().invokeLater(() -> {
                     manualReloading = false;
-                    manualStatus.setText(result.message());
+                    showManualStatus(result.message());
                     updateManualReloadEnabled();
                 }));
+    }
+
+    private void showManualStatus(String text) {
+        boolean visible = text != null && !text.isBlank();
+        manualStatus.setText(visible ? text : "");
+        manualStatus.setVisible(visible);
+        panel.revalidate();
+        panel.repaint();
     }
 
     private void notifyDisabled() {
@@ -283,13 +382,11 @@ public final class HotReloadToolWindowPanel {
 
     private static String modeTooltip(boolean enhanced) {
         if (enhanced) {
-            return "<html>增强模式（JBR）：支持增删方法/字段、接口增删、首次修改父类<br>"
-                    + "新增实例字段对已有对象为默认值（0/null），初始化器仅对新对象生效<br>"
-                    + "类层级变更受 JBR 构建与 GC 影响；再次修改父类仍需重启</html>";
+            return "<html>JBR 增强模式：支持增删方法/字段、接口增删、首次修改父类<br>"
+                    + "新增字段对已有对象为默认值；再次修改父类需重启</html>";
         }
-        return "<html>标准 JDK：仅支持方法体重载，结构改动需 JBR<br>"
-                + "JBR 增强模式：新增实例字段对已有对象为默认值（0/null）；"
-                + "类层级变更受 JBR 构建与 GC 影响，再次修改父类仍需重启</html>";
+        return "<html>标准 JDK：仅支持方法体重载<br>"
+                + "结构变更需 JBR 增强模式（设置页可一键启用 IDEA 自带 JBR）</html>";
     }
 
     private static Color statusColor(String status) {

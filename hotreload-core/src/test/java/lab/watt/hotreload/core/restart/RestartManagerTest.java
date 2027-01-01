@@ -151,8 +151,49 @@ class RestartManagerTest {
         assertNull(RestartManager.parseJavaCommand("-jar"));
         assertNull(RestartManager.parseJavaCommand("-jar -x"));
         assertNull(RestartManager.parseJavaCommand("-cp lib/app.jar com.example.Main"));
-        assertNull(RestartManager.parseJavaCommand("-m app/com.example.Main"));
-        assertNull(RestartManager.parseJavaCommand("@argfile"));
+        assertNull(RestartManager.parseJavaCommand("-m app"));
+        assertNull(RestartManager.parseJavaCommand("path/to/plain-name"));
+        assertNull(RestartManager.parseJavaCommand("@argfile-not-exists"));
+    }
+
+    @Test
+    void parsesModuleLaunchCommands() {
+        RestartManager.MainCommand command = RestartManager.parseJavaCommand(
+                "-m app/com.example.Main --server.port=8080 value");
+        assertNotNull(command);
+        assertEquals("com.example.Main", command.mainClass());
+        assertEquals(List.of("--server.port=8080", "value"), command.args());
+
+        RestartManager.MainCommand longForm = RestartManager.parseJavaCommand(
+                "--module my.module/com.example.Main");
+        assertNotNull(longForm);
+        assertEquals("com.example.Main", longForm.mainClass());
+        assertTrue(longForm.args().isEmpty());
+
+        RestartManager.MainCommand bare = RestartManager.parseJavaCommand("app/com.example.Main --x");
+        assertNotNull(bare);
+        assertEquals("com.example.Main", bare.mainClass());
+        assertEquals(List.of("--x"), bare.args());
+    }
+
+    @Test
+    void parsesArgfileLaunchCommands() throws Exception {
+        Path argfile = tempDir.resolve("app.args");
+        Files.writeString(argfile, """
+                # comment line
+                com.example.Main --name "hello world" 'single value' --flag
+                """);
+        RestartManager.MainCommand command = RestartManager.parseJavaCommand("@" + argfile);
+        assertNotNull(command);
+        assertEquals("com.example.Main", command.mainClass());
+        assertEquals(List.of("--name", "hello world", "single value", "--flag"), command.args());
+
+        Path jarArgfile = tempDir.resolve("jar.args");
+        Files.writeString(jarArgfile, "-jar app.jar --flag\n");
+        RestartManager.MainCommand jarCommand = RestartManager.parseJavaCommand("@" + jarArgfile);
+        assertNotNull(jarCommand);
+        assertTrue(jarCommand.isJarLaunch());
+        assertEquals(List.of("--flag"), jarCommand.args());
     }
 
     // ------------------------------------------------------------------
@@ -214,7 +255,7 @@ class RestartManagerTest {
     @Test
     void unsupportedLaunchCommandSkipsWithoutClosingContexts() {
         Path watchRoot = createWatchRoot("unsupported");
-        System.setProperty("sun.java.command", "-m app/com.example.Main --x");
+        System.setProperty("sun.java.command", "-cp lib/app.jar com.example.Main --x");
         AtomicInteger closes = new AtomicInteger();
         RestartManager manager = new RestartManager(List.of(watchRoot), true,
                 closes::incrementAndGet, getClass().getClassLoader(), 3, 0L);
@@ -222,6 +263,21 @@ class RestartManagerTest {
         assertFalse(manager.restart());
         assertEquals(0, closes.get());
         assertEquals(0, manager.totalRestarts());
+    }
+
+    @Test
+    void restartSupportsModuleMainCommandSyntax() throws Exception {
+        Path watchRoot = compileFakeApp("module-main");
+        Path marker = tempDir.resolve("module-main-marker.txt");
+        System.setProperty("sun.java.command", "-m app/" + FAKE_MAIN + " " + marker + " modArg");
+        AtomicInteger closes = new AtomicInteger();
+        RestartManager manager = new RestartManager(List.of(watchRoot), true,
+                closes::incrementAndGet, getClass().getClassLoader(), 3, 0L);
+
+        assertTrue(manager.restart());
+        String content = awaitMarker(marker);
+        assertEquals(1, closes.get());
+        assertTrue(content.contains("args=" + marker + ",modArg"), content);
     }
 
     // ------------------------------------------------------------------

@@ -5,8 +5,13 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import lab.watt.hotreload.core.HotReloadLog;
 import lab.watt.hotreload.core.HotReloadVersion;
+import lab.watt.hotreload.core.ReloadCoordinator;
+import lab.watt.hotreload.core.ReloadTimings;
 import lab.watt.hotreload.core.debug.DebugToolkit;
 import lab.watt.hotreload.core.debug.SqlMonitor;
+import lab.watt.hotreload.core.redefine.ClassRedefinitionEngine;
+import lab.watt.hotreload.core.redefine.initfix.InitFixEngine;
+import lab.watt.hotreload.core.redefine.initfix.InitFixLedger;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -14,6 +19,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,6 +49,7 @@ import java.util.regex.Pattern;
  *   <li>{@code GET /status}：版本、pid、重定义模式、监听根目录、最近一次重载概要（含逐类 outcomes）</li>
  *   <li>{@code GET /last-failure}：最近一次失败信息（失败的类/资源、原因、建议 hint 与逐类 outcomes）</li>
  *   <li>{@code POST /trigger}：触发全量 rescan；其它方法返回 405</li>
+ *   <li>{@code POST /await}：等待重载完成（generation + timeoutMs），返回是否完成与概要</li>
  *   <li>{@code POST /reload}：远程热部署（base64 类字节/资源内容写入首个 watch root 并触发 rescan）</li>
  *   <li>{@code POST /invoke}：反射调用静态方法、无参构造实例方法或 Spring bean 方法</li>
  *   <li>{@code POST /groovy}：通过 GroovyShell 执行脚本（Groovy 不在 classpath 时 501）</li>
@@ -75,6 +82,10 @@ public final class AgentControlServer implements AutoCloseable {
     private final ExecutorService executor;
     private final String version;
     private final String mode;
+    /** JBR 预检运行模式：structure / method-body。 */
+    private final String runMode;
+    /** JBR 预检提示列表（已格式化为 level/code: message）。 */
+    private final List<String> warnings;
     private final List<String> watchRoots;
     private final List<Path> watchRootPaths;
     private final Path statusFile;
@@ -83,6 +94,7 @@ public final class AgentControlServer implements AutoCloseable {
     private final AtomicLong triggerCount = new AtomicLong();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final ReloadCoordinator coordinator;
     private volatile Long lastTriggeredAt;
 
     /**
@@ -105,8 +117,32 @@ public final class AgentControlServer implements AutoCloseable {
      */
     public AgentControlServer(int port, String version, String mode, List<Path> watchRoots,
                               Path statusFile, Runnable triggerAction, String controlToken) throws IOException {
+        this(port, version, mode, watchRoots, statusFile, triggerAction, controlToken, null);
+    }
+
+    /**
+     * 带 reload 协调器的重载构造器：{@code coordinator} 非空时支持 {@code POST /await} 等待重载完成；
+     * 为空时 /await 返回 503。
+     */
+    public AgentControlServer(int port, String version, String mode, List<Path> watchRoots,
+                              Path statusFile, Runnable triggerAction, String controlToken,
+                              ReloadCoordinator coordinator) throws IOException {
+        this(port, version, mode, watchRoots, statusFile, triggerAction, controlToken, coordinator,
+                "method-body", List.of());
+    }
+
+    /**
+     * 带 JBR 预检运行模式与提示的重载构造器：{@code runMode} 为 structure / method-body，
+     * {@code warnings} 为预检提示列表，经 {@code GET /status} 的 {@code runMode} / {@code warnings} 字段暴露。
+     */
+    public AgentControlServer(int port, String version, String mode, List<Path> watchRoots,
+                              Path statusFile, Runnable triggerAction, String controlToken,
+                              ReloadCoordinator coordinator, String runMode, List<String> warnings)
+            throws IOException {
         this.version = version == null || version.isBlank() ? HotReloadVersion.current() : version;
         this.mode = mode == null || mode.isBlank() ? "standard" : mode;
+        this.runMode = (runMode == null || runMode.isBlank()) ? "method-body" : runMode;
+        this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
         List<String> roots = new ArrayList<>();
         List<Path> rootPaths = new ArrayList<>();
         if (watchRoots != null) {
@@ -122,6 +158,7 @@ public final class AgentControlServer implements AutoCloseable {
         this.statusFile = statusFile;
         this.triggerAction = triggerAction;
         this.controlToken = controlToken == null || controlToken.isBlank() ? null : controlToken.trim();
+        this.coordinator = coordinator;
         this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         // JDK HttpServer 的 handler 线程不会继承调用方 TCCL，这里显式沿用创建控制服务时的 TCCL，
         // 便于 /invoke 等反射能力按应用类加载器解析类（测试与自定义 ClassLoader 场景也依赖这一点）
@@ -210,6 +247,14 @@ public final class AgentControlServer implements AutoCloseable {
             handleTrigger(exchange);
             return;
         }
+        if ("/await".equals(path)) {
+            if (!"POST".equalsIgnoreCase(method)) {
+                respondMethodNotAllowed(exchange, "POST");
+                return;
+            }
+            handleAwait(exchange);
+            return;
+        }
         if ("/reload".equals(path)) {
             if (!"POST".equalsIgnoreCase(method)) {
                 respondMethodNotAllowed(exchange, "POST");
@@ -258,6 +303,38 @@ public final class AgentControlServer implements AutoCloseable {
             }
             return;
         }
+        if ("/stale".equals(path)) {
+            if (!"GET".equalsIgnoreCase(method)) {
+                respondMethodNotAllowed(exchange, "GET");
+                return;
+            }
+            handleStale(exchange);
+            return;
+        }
+        if ("/diagnose".equals(path)) {
+            if (!"GET".equalsIgnoreCase(method)) {
+                respondMethodNotAllowed(exchange, "GET");
+                return;
+            }
+            handleDiagnose(exchange);
+            return;
+        }
+        if ("/inspect".equals(path)) {
+            if (!"GET".equalsIgnoreCase(method)) {
+                respondMethodNotAllowed(exchange, "GET");
+                return;
+            }
+            handleInspect(exchange);
+            return;
+        }
+        if ("/list-methods".equals(path)) {
+            if (!"GET".equalsIgnoreCase(method)) {
+                respondMethodNotAllowed(exchange, "GET");
+                return;
+            }
+            handleListMethods(exchange);
+            return;
+        }
         respond(exchange, 404, errorJson("not found: " + path), null);
     }
 
@@ -293,6 +370,57 @@ public final class AgentControlServer implements AutoCloseable {
         json.put("triggerCount", count);
         json.put("time", now);
         respond(exchange, 200, toJson(json), null);
+    }
+
+    // ------------------------------------------------------------------ POST /await
+
+    private void handleAwait(HttpExchange exchange) throws IOException {
+        if (coordinator == null) {
+            respondError(exchange, 503, "reload coordinator is not available");
+            return;
+        }
+        Map<String, Object> body;
+        try {
+            body = readJsonObject(exchange);
+        } catch (DebugToolkit.DebugException e) {
+            respondError(exchange, e.status(), e.getMessage());
+            return;
+        }
+        long generation = parseLongParam(body.get("generation"), 0L);
+        long timeoutMs = parseLongParam(body.get("timeoutMs"), 15000L);
+        ReloadCoordinator.AwaitResult result;
+        try {
+            result = coordinator.awaitReloadComplete(generation, timeoutMs);
+        } catch (RuntimeException e) {
+            HotReloadLog.warn("await failed: " + e, e);
+            respondError(exchange, 500, "await failed: " + e);
+            return;
+        }
+        ReloadCoordinator.FlushSummary summary = result.summary();
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("completed", result.completed());
+        json.put("generation", result.generation());
+        json.put("applied", summary.applied());
+        json.put("skipped", summary.skipped());
+        json.put("rejected", summary.rejected());
+        json.put("failed", summary.failed());
+        json.put("restartRequested", summary.restartRequested());
+        json.put("reason", summary.reason());
+        respond(exchange, 200, toJson(json), null);
+    }
+
+    private static long parseLongParam(Object raw, long fallback) {
+        if (raw instanceof Number number) {
+            return number.longValue();
+        }
+        if (raw instanceof String text && !text.isBlank()) {
+            try {
+                return Long.parseLong(text.trim());
+            } catch (NumberFormatException ignored) {
+                // 落到回退值
+            }
+        }
+        return fallback;
     }
 
     // ------------------------------------------------------------------ POST /reload
@@ -499,6 +627,52 @@ public final class AgentControlServer implements AutoCloseable {
             }
             return DebugToolkit.invoke(null, resolved, method, args);
         }
+    }
+
+    /**
+     * 在活跃 Spring 上下文中按 bean 名解析实例的 Class：先 getBean(name) 取实例再 getClass()，
+     * 找不到时返回 null（调用方可回退到按类型解析）。
+     */
+    private static Class<?> resolveBeanClassByName(String beanName) {
+        if (beanName == null || beanName.isBlank()) {
+            return null;
+        }
+        Class<?> registry;
+        try {
+            registry = loadClassByName(SPRING_CONTEXT_REGISTRY);
+        } catch (ClassNotFoundException | LinkageError | RuntimeException e) {
+            return null;
+        }
+        List<Object> contexts = new ArrayList<>();
+        try {
+            Method getActiveContexts = registry.getMethod("getActiveContexts");
+            Object value = getActiveContexts.invoke(null);
+            if (value instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item != null) {
+                        contexts.add(item);
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return null;
+        }
+        for (Object context : contexts) {
+            Method getBean = findSingleParamMethod(context.getClass(), "getBean", String.class);
+            if (getBean == null) {
+                continue;
+            }
+            try {
+                makeAccessible(getBean);
+                Object beanInstance = getBean.invoke(context, beanName.trim());
+                if (beanInstance != null) {
+                    return beanInstance.getClass();
+                }
+            } catch (Throwable ignored) {
+                // 当前上下文没有该 bean，尝试下一个
+            }
+        }
+        return null;
     }
 
     /**
@@ -848,6 +1022,283 @@ public final class AgentControlServer implements AutoCloseable {
         respond(exchange, 200, toJson(json), null);
     }
 
+    // ------------------------------------------------------------------ GET /stale、/diagnose、/inspect（只读证据工具）
+
+    private void handleStale(HttpExchange exchange) throws IOException {
+        ReloadCoordinator coordinator = this.coordinator;
+        Map<String, Object> json = new LinkedHashMap<>();
+        if (coordinator == null || coordinator.engine() == null) {
+            respondError(exchange, 503, "reload coordinator is not available");
+            return;
+        }
+        try {
+            List<ClassRedefinitionEngine.StaleEntry> stale = coordinator.engine().staleClasses();
+            List<Map<String, Object>> items = new ArrayList<>(stale.size());
+            for (ClassRedefinitionEngine.StaleEntry entry : stale) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("className", entry.className());
+                item.put("classLoader", entry.classLoader());
+                item.put("reason", entry.reason());
+                item.put("digest", entry.digest());
+                items.add(item);
+            }
+            json.put("ok", true);
+            json.put("staleCount", items.size());
+            json.put("stale", items);
+            respond(exchange, 200, toJson(json), null);
+        } catch (Throwable t) {
+            HotReloadLog.warn("stale check failed: " + t, t);
+            respondError(exchange, 500, "stale check failed: " + t);
+        }
+    }
+
+    private void handleDiagnose(HttpExchange exchange) throws IOException {
+        Map<String, Object> json = new LinkedHashMap<>();
+        StatusSnapshot snapshot = loadStatus();
+        // 最近一轮概要（applied/skipped/rejected/failed、generation、是否快速重启）
+        Map<String, Object> lastReload = lastReloadMap(snapshot);
+        json.put("lastReload", lastReload);
+        // 最近一次失败（failed、hints、outcomes）
+        Map<String, Object> lastFailure = new LinkedHashMap<>();
+        if (snapshot == null) {
+            lastFailure.put("available", false);
+            lastFailure.put("hasFailure", false);
+            lastFailure.put("failed", List.of());
+            lastFailure.put("hints", List.of());
+            lastFailure.put("outcomes", List.of());
+        } else {
+            lastFailure.put("available", true);
+            lastFailure.put("hasFailure", snapshot.hasFailure());
+            lastFailure.put("status", snapshot.status());
+            lastFailure.put("failed", snapshot.failed());
+            lastFailure.put("hints", snapshot.hints());
+            lastFailure.put("outcomes", outcomeMaps(snapshot.outcomes()));
+        }
+        json.put("lastFailure", lastFailure);
+        // 协调器最近一轮概要（被拒绝 outcome、失败计数与原因）
+        if (coordinator != null) {
+            ReloadCoordinator.FlushSummary flush = coordinator.lastFlushSummary();
+            Map<String, Object> flushMap = new LinkedHashMap<>();
+            flushMap.put("generation", flush.generation());
+            flushMap.put("applied", flush.applied());
+            flushMap.put("skipped", flush.skipped());
+            flushMap.put("rejected", flush.rejected());
+            flushMap.put("failed", flush.failed());
+            flushMap.put("restartRequested", flush.restartRequested());
+            flushMap.put("reason", flush.reason());
+            json.put("flushSummary", flushMap);
+            List<Map<String, Object>> rejectedOutcomes = new ArrayList<>();
+            if (snapshot != null) {
+                for (StatusOutcome outcome : snapshot.outcomes()) {
+                    if ("rejected".equals(outcome.status())) {
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("className", outcome.className());
+                        item.put("reason", outcome.reason());
+                        rejectedOutcomes.add(item);
+                    }
+                }
+            }
+            json.put("rejectedOutcomes", rejectedOutcomes);
+        }
+        // InitFix ledger 失败记录
+        List<Map<String, Object>> ledger = new ArrayList<>();
+        try {
+            for (InitFixLedger.LedgerEntry entry : InitFixEngine.ledger().allEntries()) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("owner", entry.owner());
+                item.put("field", entry.field());
+                item.put("reasonCode", entry.reasonCode() == null ? null : entry.reasonCode().name());
+                item.put("detail", entry.detail());
+                item.put("attempts", entry.attempts());
+                item.put("lastAttempt", entry.lastAttempt());
+                ledger.add(item);
+            }
+        } catch (Throwable t) {
+            HotReloadLog.debug("cannot read initfix ledger: " + t);
+        }
+        json.put("initfixLedger", ledger);
+        // 异常摘要/堆栈截断：从 failed 列表与 hints 提取可读失败原因
+        List<String> failureHints = snapshot == null ? List.of() : snapshot.hints();
+        List<String> failureSummary = snapshot == null ? List.of() : snapshot.failed();
+        json.put("failureHints", failureHints);
+        json.put("failureSummary", failureSummary);
+        json.put("restartAdvice", needsRestartAdvice(snapshot, failureHints));
+        respond(exchange, 200, toJson(json), null);
+    }
+
+    private static boolean needsRestartAdvice(StatusSnapshot snapshot, List<String> hints) {
+        if (snapshot != null && snapshot.hasFailure()) {
+            for (String hint : hints) {
+                if (hint != null && hint.contains("重启")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void handleInspect(HttpExchange exchange) throws IOException {
+        ReloadCoordinator coordinator = this.coordinator;
+        Map<String, Object> json = new LinkedHashMap<>();
+        if (coordinator == null || coordinator.engine() == null) {
+            respondError(exchange, 503, "reload coordinator is not available");
+            return;
+        }
+        Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
+        String className = query.get("className");
+        String instanceIndexRaw = query.get("instanceId");
+        String fieldName = query.get("field");
+        Integer instanceIndex = null;
+        if (instanceIndexRaw != null && !instanceIndexRaw.isBlank()) {
+            try {
+                instanceIndex = Integer.parseInt(instanceIndexRaw.trim());
+            } catch (NumberFormatException ignored) {
+                // 非法序号：留空，仅返回类信息
+            }
+        }
+        try {
+            Map<String, Object> info = coordinator.engine().inspect(className, instanceIndex, fieldName);
+            json.put("ok", true);
+            json.putAll(info);
+            respond(exchange, 200, toJson(json), null);
+        } catch (Throwable t) {
+            HotReloadLog.warn("inspect failed: " + t, t);
+            json.put("ok", false);
+            json.put("error", "inspect failed: " + t);
+            respond(exchange, 200, toJson(json), null);
+        }
+    }
+
+    private static Map<String, String> parseQuery(String raw) {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (raw == null || raw.isBlank()) {
+            return result;
+        }
+        for (String pair : raw.split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx < 0) {
+                result.put(pair, "");
+                continue;
+            }
+            String key = urlDecode(pair.substring(0, idx));
+            String value = urlDecode(pair.substring(idx + 1));
+            result.put(key, value);
+        }
+        return result;
+    }
+
+    private static String urlDecode(String text) {
+        try {
+            return java.net.URLDecoder.decode(text, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return text;
+        }
+    }
+
+    // ------------------------------------------------------------------ GET /list-methods（只读方法发现）
+
+    private void handleListMethods(HttpExchange exchange) throws IOException {
+        Map<String, String> query = parseQuery(exchange.getRequestURI().getRawQuery());
+        String className = query.get("className");
+        String bean = query.get("bean");
+        Object targetClass;
+        String targetLabel;
+        if (bean != null && !bean.isBlank()) {
+            // 先按 bean 名解析实例，取其 Class；再回退按类型全名/简单名解析
+            Class<?> type = tryLoadClass(bean.trim());
+            if (type == null) {
+                type = resolveBeanClassByName(bean.trim());
+            }
+            if (type == null) {
+                type = tryLoadClass(bean.trim());
+            }
+            if (type == null) {
+                respondError(exchange, 404, "bean or class not found: " + bean);
+                return;
+            }
+            targetClass = type;
+            targetLabel = "bean: " + bean;
+        } else if (className != null && !className.isBlank()) {
+            try {
+                targetClass = loadClassByName(className.trim());
+            } catch (ClassNotFoundException e) {
+                respondError(exchange, 404, "class not found: " + className);
+                return;
+            }
+            targetLabel = "class: " + className;
+        } else {
+            respondError(exchange, 400, "className or bean query parameter is required");
+            return;
+        }
+        List<Map<String, Object>> methods = new ArrayList<>();
+        Class<?> cls = (Class<?>) targetClass;
+        Set<String> seen = new LinkedHashSet<>();
+        for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+            for (Method method : c.getDeclaredMethods()) {
+                if (method.isBridge() || method.isSynthetic()) {
+                    continue;
+                }
+                String key = signatureKey(method);
+                if (seen.add(key)) {
+                    methods.add(methodMap(method, cls));
+                }
+            }
+        }
+        for (Class<?> iface : collectInterfaces(cls)) {
+            for (Method method : iface.getMethods()) {
+                if (method.isBridge() || method.isSynthetic()) {
+                    continue;
+                }
+                String key = signatureKey(method);
+                if (seen.add(key)) {
+                    methods.add(methodMap(method, cls));
+                }
+            }
+        }
+        Map<String, Object> json = new LinkedHashMap<>();
+        json.put("ok", true);
+        json.put("target", targetLabel);
+        json.put("className", cls.getName());
+        json.put("simpleName", cls.getSimpleName());
+        json.put("methodCount", methods.size());
+        json.put("methods", methods);
+        respond(exchange, 200, toJson(json), null);
+    }
+
+    private static String signatureKey(Method method) {
+        StringBuilder sb = new StringBuilder(method.getName());
+        sb.append('(');
+        Class<?>[] types = method.getParameterTypes();
+        for (int i = 0; i < types.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(types[i].getName());
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
+    private static Map<String, Object> methodMap(Method method, Class<?> declaringClass) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("name", method.getName());
+        List<String> paramTypes = new ArrayList<>();
+        List<String> paramNames = new ArrayList<>();
+        Class<?>[] types = method.getParameterTypes();
+        for (Class<?> type : types) {
+            paramTypes.add(type.getName());
+        }
+        map.put("paramTypes", paramTypes);
+        map.put("paramCount", types.length);
+        map.put("returnType", method.getReturnType().getName());
+        int mods = method.getModifiers();
+        map.put("static", Modifier.isStatic(mods));
+        map.put("public", Modifier.isPublic(mods));
+        map.put("abstract", Modifier.isAbstract(mods));
+        map.put("declaringClass", method.getDeclaringClass().getName());
+        return map;
+    }
+
     // ------------------------------------------------------------------ 请求体解析
 
     private static Map<String, Object> readJsonObject(HttpExchange exchange)
@@ -908,11 +1359,19 @@ public final class AgentControlServer implements AutoCloseable {
         json.put("version", version);
         json.put("pid", ProcessHandle.current().pid());
         json.put("mode", mode);
+        json.put("runMode", runMode);
+        json.put("warnings", warnings);
         json.put("watchRoots", watchRoots);
         json.put("controlPort", port());
         json.put("triggerCount", triggerCount.get());
         json.put("lastTriggeredAt", lastTriggeredAt);
-        json.put("lastReload", lastReloadMap(loadStatus()));
+        StatusSnapshot snapshot = loadStatus();
+        json.put("lastReload", lastReloadMap(snapshot));
+        json.put("generation", coordinator == null ? 0L : coordinator.lastGeneration());
+        String startupTimings = snapshot == null ? null : snapshot.startupTimings();
+        if (startupTimings != null) {
+            json.put("startupTimings", startupTimings);
+        }
         return toJson(json);
     }
 
@@ -966,7 +1425,34 @@ public final class AgentControlServer implements AutoCloseable {
         reload.put("failed", snapshot.failed());
         reload.put("hints", snapshot.hints());
         reload.put("outcomes", outcomeMaps(snapshot.outcomes()));
+        ReloadTimings timings = snapshot.timings();
+        if (timings != null) {
+            reload.put("timings", timingsMap(timings));
+        }
         return reload;
+    }
+
+    /** lastReload.timings 结构：各阶段毫秒数 + 逐插件明细（名称/毫秒）。 */
+    private static Map<String, Object> timingsMap(ReloadTimings timings) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("debounce", timings.debounceMs());
+        map.put("collect", timings.collectMs());
+        map.put("engine", timings.engineMs());
+        map.put("safetyGate", timings.safetyGateMs());
+        map.put("phaseA", timings.phaseAMs());
+        map.put("phaseB", timings.phaseBMs());
+        map.put("phaseC", timings.phaseCMs());
+        map.put("pluginRefresh", timings.pluginRefreshMs());
+        map.put("total", timings.totalMs());
+        List<Map<String, Object>> plugins = new ArrayList<>(timings.pluginTimings().size());
+        for (Map.Entry<String, Long> entry : timings.pluginTimings().entrySet()) {
+            Map<String, Object> plugin = new LinkedHashMap<>();
+            plugin.put("name", entry.getKey());
+            plugin.put("ms", entry.getValue());
+            plugins.add(plugin);
+        }
+        map.put("plugins", plugins);
+        return map;
     }
 
     private static List<Map<String, Object>> outcomeMaps(List<StatusOutcome> outcomes) {
@@ -1004,13 +1490,16 @@ public final class AgentControlServer implements AutoCloseable {
                 splitList(properties.getProperty("resources"), ","),
                 splitList(properties.getProperty("failed"), "; "),
                 splitList(properties.getProperty("hints"), "; "),
-                parseOutcomes(properties.getProperty("outcomes")));
+                parseOutcomes(properties.getProperty("outcomes")),
+                ReloadTimings.load(properties),
+                properties.getProperty("startupTimings"));
     }
 
     private record StatusSnapshot(String status, Long time, Long seq,
                                   List<String> redefined, List<String> resources,
                                   List<String> failed, List<String> hints,
-                                  List<StatusOutcome> outcomes) {
+                                  List<StatusOutcome> outcomes,
+                                  ReloadTimings timings, String startupTimings) {
         boolean hasFailure() {
             return "failed".equals(status) || !failed.isEmpty();
         }

@@ -14,11 +14,11 @@ import lab.watt.hotreload.core.watch.DirectoryWatcher;
 import java.io.File;
 import java.io.IOException;
 import java.lang.instrument.Instrumentation;
-import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -48,20 +48,47 @@ public final class AgentBootstrap {
         if (!STARTED.compareAndSet(false, true)) {
             return;
         }
+        long totalStartNanos = System.nanoTime();
         try {
+            long configStartNanos = System.nanoTime();
             HotReloadConfig config = HotReloadConfig.load();
             HotReloadLog.init(config.logLevel(), config.logFile());
 
             List<Path> watchRoots = resolveWatchRoots(config);
+            // 类路径覆盖目录：纳入监听并触发重载，同时作为引擎 override 根（读类字节优先）
+            List<Path> overrideRoots = new ArrayList<>();
+            for (Path path : config.extraClasspath()) {
+                if (addIfDirectory(overrideRoots, path)) {
+                    addIfDirectory(watchRoots, path);
+                }
+            }
+            // 外部资源目录：纳入监听，资源变化触发资源刷新流程
+            for (Path path : config.watchResources()) {
+                addIfDirectory(watchRoots, path);
+            }
             FatJarSupport.PreparedFatJar fatJar = prepareFatJar(config);
             if (fatJar != null) {
                 watchRoots.add(fatJar.classesRoot());
             }
+            long configMs = elapsedMs(configStartNanos);
             HotReloadLog.info("HotReload " + HotReloadVersion.current() + " starting");
-            boolean enhanced = enhancedRedefinitionEnabled();
+            JbrPrecheck.Result precheck = JbrPrecheck.run();
+            for (JbrPrecheck.Warning warning : precheck.warnings()) {
+                if (warning.level() == JbrPrecheck.Level.WARN) {
+                    HotReloadLog.warn("[JBR预检][" + warning.code() + "] " + warning.message());
+                } else {
+                    HotReloadLog.info("[JBR预检][" + warning.code() + "] " + warning.message());
+                }
+            }
+            boolean enhanced = precheck.enhanced();
+            String runMode = precheck.runMode();
             HotReloadLog.info("class redefinition mode: " + (enhanced
-                    ? "enhanced (JetBrains Runtime)" : "standard JDK (method body changes only)"));
-            StatusReporter.configure(config.statusFile(), enhanced ? "enhanced" : "standard");
+                    ? "enhanced (JetBrains Runtime) / 运行模式=" + runMode
+                    : "standard JDK (method body changes only) / 运行模式=" + runMode));
+            StatusReporter.configure(config.statusFile(), enhanced ? "enhanced" : "standard",
+                    runMode, precheck.warnings().stream()
+                            .map(w -> w.level() + "/" + w.code() + ": " + w.message())
+                            .toList());
             System.setProperty("hotreload.agent.loaded", "true");
             if (watchRoots.isEmpty()) {
                 HotReloadLog.warn("no watch directory found: set -Dhotreload.watch=<dir> or add hotreload.properties");
@@ -77,13 +104,17 @@ public final class AgentBootstrap {
                         + "continuing with directory watch roots only");
             }
 
+            long pluginsStartNanos = System.nanoTime();
             PluginEnvironment environment = new PluginEnvironment(instrumentation, watchRoots, config.asMap());
             PluginManager plugins = new PluginManager(environment);
             plugins.init();
+            long pluginsMs = elapsedMs(pluginsStartNanos);
 
+            long watchStartNanos = System.nanoTime();
+            RestartManager restartManager = new RestartManager(watchRoots, config.fastRestart());
             ReloadCoordinator currentCoordinator = new ReloadCoordinator(
-                    config, new ClassRedefinitionEngine(instrumentation, watchRoots), plugins,
-                    new RestartManager(watchRoots, config.fastRestart()));
+                    config, new ClassRedefinitionEngine(instrumentation, watchRoots, overrideRoots), plugins,
+                    restartManager, enhanced ? "enhanced" : "standard");
             coordinator = currentCoordinator;
             List<Path> directoryRoots = new ArrayList<>(watchRoots);
             if (fatJar != null) {
@@ -95,16 +126,33 @@ public final class AgentBootstrap {
                 watcher.start();
             }
             if (fatJar != null) {
-                startFatJarWatcher(fatJar, config, currentCoordinator);
+                startFatJarWatcher(fatJar, config, currentCoordinator, restartManager);
             }
             startDependencyWatcher(instrumentation, config);
-            startControlServer(config, enhanced ? "enhanced" : "standard", watchRoots);
+            long watchMs = elapsedMs(watchStartNanos);
+
+            long controlStartNanos = System.nanoTime();
+            startControlServer(config, enhanced ? "enhanced" : "standard", runMode,
+                    precheck.warnings().stream()
+                            .map(w -> w.level() + "/" + w.code() + ": " + w.message())
+                            .toList(), watchRoots);
             startLiveReloadServer(config, currentCoordinator);
+            long controlMs = elapsedMs(controlStartNanos);
+
+            long totalMs = elapsedMs(totalStartNanos);
+            String startupTimings = "config=" + configMs + ",plugins=" + pluginsMs
+                    + ",watch=" + watchMs + ",control=" + controlMs;
+            HotReloadLog.info("startup timings: " + startupTimings + " (total=" + totalMs + "ms)");
+            StatusReporter.setStartupTimings(startupTimings);
             Runtime.getRuntime().addShutdownHook(new Thread(AgentBootstrap::shutdown, "hotreload-shutdown"));
             HotReloadLog.info("HotReload started: save compiled classes to hot reload");
         } catch (Throwable t) {
             HotReloadLog.error("HotReload failed to start", t);
         }
+    }
+
+    private static long elapsedMs(long startNanos) {
+        return Math.max(0L, (System.nanoTime() - startNanos) / 1_000_000L);
     }
 
     /**
@@ -136,10 +184,12 @@ public final class AgentBootstrap {
 
     private static void startFatJarWatcher(FatJarSupport.PreparedFatJar fatJar,
                                            HotReloadConfig config,
-                                           ReloadCoordinator currentCoordinator) {
+                                           ReloadCoordinator currentCoordinator,
+                                           RestartManager restartManager) {
         try {
             FatJarWatcher jarWatcher = new FatJarWatcher(fatJar.jarPath(), fatJar.classesRoot(),
-                    fatJar.snapshot(), config.debounceMillis(), currentCoordinator::onFileChange);
+                    fatJar.snapshot(), config.debounceMillis(), currentCoordinator::onFileChange,
+                    () -> restartManager.requestRestart("BOOT-INF/lib dependency jar changed in fat-jar"));
             jarWatcher.start();
             fatJarWatcher = jarWatcher;
             HotReloadLog.info("watching Spring Boot fat-jar for rebuild: " + fatJar.jarPath());
@@ -167,8 +217,10 @@ public final class AgentBootstrap {
 
     /**
      * 配置了 hotreload.control-port (>0) 时启动本地 HTTP 控制接口；绑定失败仅 warn 并跳过，不影响 agent 主流程。
+     * {@code runMode} 与 {@code warnings} 来自 JBR 预检，经 /status 暴露。
      */
-    private static void startControlServer(HotReloadConfig config, String mode, List<Path> watchRoots) {
+    private static void startControlServer(HotReloadConfig config, String mode, String runMode,
+                                           List<String> warnings, List<Path> watchRoots) {
         int port = config.controlPort();
         if (port <= 0) {
             return;
@@ -181,7 +233,7 @@ public final class AgentBootstrap {
                             throw new IllegalStateException("directory watcher is not running");
                         }
                         current.rescanNow();
-                    }, config.controlToken());
+                    }, config.controlToken(), coordinator, runMode, warnings);
             server.start();
             controlServer = server;
             HotReloadLog.info("control endpoint listening on http://127.0.0.1:" + server.port());
@@ -228,26 +280,15 @@ public final class AgentBootstrap {
         return new ArrayList<>(roots);
     }
 
-    private static void addIfDirectory(Set<Path> roots, Path path) {
+    private static boolean addIfDirectory(Collection<Path> roots, Path path) {
         try {
             Path normalized = path.toAbsolutePath().normalize();
             if (Files.isDirectory(normalized)) {
                 roots.add(normalized.toRealPath());
+                return true;
             }
         } catch (Exception e) {
             HotReloadLog.debug("skip watch path " + path + ": " + e);
-        }
-    }
-
-    private static boolean enhancedRedefinitionEnabled() {
-        try {
-            for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-                if (arg.contains("AllowEnhancedClassRedefinition")) {
-                    return true;
-                }
-            }
-        } catch (Throwable ignored) {
-            // ignore
         }
         return false;
     }

@@ -19,6 +19,8 @@ import java.util.Locale;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 /**
  * 插件管理：通过 ServiceLoader 发现 ReloadPlugin 实现，回调异常只记录不断链路。
@@ -35,6 +37,8 @@ public final class PluginManager {
     private final List<ReloadPlugin> plugins = new ArrayList<>();
     private final List<ReloadPlugin> candidates;
     private final Set<String> disabledPlugins;
+    /** 单次重载的插件耗时回调（coordinator 注入）；null 表示不采集。 */
+    private volatile BiConsumer<String, Long> pluginTimingSink;
 
     public PluginManager(PluginEnvironment environment) {
         this(environment, null, null);
@@ -43,7 +47,7 @@ public final class PluginManager {
     /**
      * 测试用：指定候选插件集合，禁用集合仍从环境配置 / HotReloadConfig 解析。
      */
-    PluginManager(PluginEnvironment environment, List<ReloadPlugin> candidates) {
+    public PluginManager(PluginEnvironment environment, List<ReloadPlugin> candidates) {
         this(environment, candidates, null);
     }
 
@@ -148,46 +152,59 @@ public final class PluginManager {
         return normalized.isEmpty() ? Set.of() : Collections.unmodifiableSet(normalized);
     }
 
+    /**
+     * 设置单次重载的插件耗时回调（插件名，耗时毫秒）：coordinator 在 flush 期间注入，
+     * 回调内不应阻塞或抛异常；null 清除。
+     */
+    public void setPluginTimingSink(BiConsumer<String, Long> sink) {
+        this.pluginTimingSink = sink;
+    }
+
     public List<ReloadPlugin> plugins() {
         return List.copyOf(plugins);
     }
 
     public void fireClassesRedefined(ClassesRedefinedEvent event) {
         for (ReloadPlugin plugin : plugins) {
-            try {
-                plugin.onClassesRedefined(event);
-            } catch (Throwable t) {
-                HotReloadLog.warn("plugin " + plugin.name() + " onClassesRedefined failed: " + t, t);
-            }
+            firePlugin(plugin, plugin::onClassesRedefined, event);
         }
     }
 
     public void fireResourceChanged(ResourceChangedEvent event) {
         for (ReloadPlugin plugin : plugins) {
-            try {
-                plugin.onResourceChanged(event);
-            } catch (Throwable t) {
-                HotReloadLog.warn("plugin " + plugin.name() + " onResourceChanged failed: " + t, t);
-            }
+            firePlugin(plugin, plugin::onResourceChanged, event);
         }
     }
 
     public void fireClassFilesAdded(ClassFilesAddedEvent event) {
         for (ReloadPlugin plugin : plugins) {
-            try {
-                plugin.onClassFilesAdded(event);
-            } catch (Throwable t) {
-                HotReloadLog.warn("plugin " + plugin.name() + " onClassFilesAdded failed: " + t, t);
-            }
+            firePlugin(plugin, plugin::onClassFilesAdded, event);
         }
     }
 
     public void fireClassFilesDeleted(ClassFilesDeletedEvent event) {
         for (ReloadPlugin plugin : plugins) {
-            try {
-                plugin.onClassFilesDeleted(event);
-            } catch (Throwable t) {
-                HotReloadLog.warn("plugin " + plugin.name() + " onClassFilesDeleted failed: " + t, t);
+            firePlugin(plugin, plugin::onClassFilesDeleted, event);
+        }
+    }
+
+    /**
+     * 单个插件回调：异常隔离，同时按 {@link #pluginTimingSink} 记录耗时（纳秒→毫秒）。
+     */
+    private <T> void firePlugin(ReloadPlugin plugin, Consumer<T> action, T event) {
+        long startNanos = System.nanoTime();
+        try {
+            action.accept(event);
+        } catch (Throwable t) {
+            HotReloadLog.warn("plugin " + safeName(plugin) + " callback failed: " + t, t);
+        } finally {
+            BiConsumer<String, Long> sink = pluginTimingSink;
+            if (sink != null) {
+                try {
+                    sink.accept(plugin.name(), System.nanoTime() - startNanos);
+                } catch (Throwable ignored) {
+                    // 耗时回调自身异常不影响插件链路
+                }
             }
         }
     }

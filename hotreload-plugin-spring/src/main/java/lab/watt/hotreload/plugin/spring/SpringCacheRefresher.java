@@ -373,10 +373,15 @@ final class SpringCacheRefresher {
                 if (builder == null) {
                     continue;
                 }
-                boolean advisors = SpringFieldSupport.clearMapField(builder, "advisorsCache");
-                boolean factories = SpringFieldSupport.clearMapField(builder, "aspectFactoryCache");
-                if (advisors || factories) {
-                    HotReloadLog.debug("[spring] cleared AspectJ advisor caches for " + creatorName);
+                // 只重置索引 aspectBeanNames（volatile），让下一次 buildAspectJAdvisors() 全量重扫并覆盖
+                // advisorsCache / aspectFactoryCache。不能直接清空这两个缓存 Map：
+                // Spring 7 中 singleton aspect 的 advisors 只写入 advisorsCache、prototype 只写入
+                // aspectFactoryCache，而 buildAspectJAdvisors() 在 aspectBeanNames 非空时跳过重建，
+                // 随后遍历旧索引时从两个空 Map 都取不到 factory，会触发
+                // Assert.state(factory != null, "Factory must not be null")，导致该上下文之后所有 Bean
+                // 创建失败且不可自愈（只能重启）。重置 volatile 索引还能避免清空 Map 期间的并发读不一致。
+                if (SpringFieldSupport.writeField(builder, "aspectBeanNames", null)) {
+                    HotReloadLog.debug("[spring] invalidated AspectJ advisor cache index for " + creatorName);
                 }
             } catch (Throwable t) {
                 HotReloadLog.debug("[spring] aspect advisor cache clear skipped for " + creatorName + ": " + t);

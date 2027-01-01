@@ -242,6 +242,11 @@ final class SpringBeanRefresher {
                         || SpringSecurityReloadGuard.hasExistingFilterChainBean(factory, beanName, changed)) {
                     continue;
                 }
+                if (changed.isInterface()) {
+                    // 接口本身不会被组件扫描注册为 @Component Bean；其产物 Bean 由 FactoryBean 提供
+                    // （MyBatis Mapper、OpenFeign 客户端等），接口重定义后不得按"不再 @Component"注销
+                    continue;
+                }
                 boolean component = SpringAnnotations.hasAnnotation(changed, COMPONENT_ANNOTATION)
                         || SpringAnnotations.hasAnnotation(changed, CONFIGURATION_ANNOTATION);
                 if (component) {
