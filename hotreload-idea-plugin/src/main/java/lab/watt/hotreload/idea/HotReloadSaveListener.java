@@ -262,7 +262,7 @@ public final class HotReloadSaveListener implements FileDocumentManagerListener 
      */
     private static List<VirtualFile> findReferencingFiles(Project project, VirtualFile sourceFile) {
         try {
-            List<VirtualFile> referencing = ReadAction.compute(
+            List<VirtualFile> referencing = ReadAction.computeBlocking(
                     () -> collectReferencingFiles(project, sourceFile));
             return referencing == null ? List.of() : referencing;
         } catch (Throwable t) {

@@ -77,7 +77,7 @@ final class HotReloadManualReloader {
 
         Collected collected;
         try {
-            collected = ReadAction.compute(() -> collect(project));
+            collected = ReadAction.computeBlocking(() -> collect(project));
         } catch (Throwable t) {
             LOG.warn("HotReload manual reload cannot collect project sources: " + t, t);
             return new Result(false, "手动重载失败：无法收集项目源码文件（" + t.getMessage() + "）");
@@ -89,7 +89,7 @@ final class HotReloadManualReloader {
         int syncedResources = 0;
         for (ResourceTarget target : collected.resources()) {
             try {
-                Boolean synced = ReadAction.compute(() ->
+                Boolean synced = ReadAction.computeBlocking(() ->
                         HotReloadSaveListener.syncResource(target.module(), target.sourceRoot(), target.file()));
                 if (Boolean.TRUE.equals(synced)) {
                     syncedResources++;

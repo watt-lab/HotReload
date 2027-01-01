@@ -1,6 +1,7 @@
 package lab.watt.hotreload.idea;
 
 import com.intellij.execution.ExecutionListener;
+import com.intellij.execution.process.BaseProcessHandler;
 import com.intellij.execution.process.ProcessHandler;
 import com.intellij.execution.runners.ExecutionEnvironment;
 import com.intellij.openapi.application.ApplicationManager;
@@ -30,11 +31,12 @@ public final class HotReloadAttachListener implements ExecutionListener {
             if (!isEnabled()) {
                 return;
             }
-            processHandler.getNativePid().whenComplete((pid, error) -> {
-                if (pid != null && pid > 0 && isEnabled()) {
-                    attachAsync(pid);
-                }
-            });
+            // 避免调用实验性 API ProcessHandler.getNativePid()：本地 OS 进程直接从 BaseProcessHandler 取 JDK PID
+            Process process = processHandler instanceof BaseProcessHandler<?> base ? base.getProcess() : null;
+            long pid = process == null ? -1L : process.pid();
+            if (pid > 0 && isEnabled()) {
+                attachAsync(pid);
+            }
         } catch (Throwable t) {
             LOG.debug("HotReload dynamic attach scheduling skipped: " + t);
         }

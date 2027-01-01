@@ -122,7 +122,7 @@ final class HotReloadDependencySync {
         }
         List<Path> jars;
         try {
-            jars = ReadAction.compute(() -> collectDependencyJars(project));
+            jars = ReadAction.computeBlocking(() -> collectDependencyJars(project));
             if (jars == null) {
                 jars = List.of();
             }
